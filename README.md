@@ -86,8 +86,10 @@ The API can be configured using environment variables. If environment variables 
 | `FSAPI_AUTH_TOKENS` | Comma-separated Bearer tokens for authentication | *(none)* |
 | `BROADCAST_URL` | WebSocket worker base URL for real-time event broadcasts | *(none)* |
 | `BROADCAST_SECRET` | Auth token for the broadcast endpoint (`X-Worker-Auth` header) | *(none)* |
-| `RESOLVE_URL` | REST endpoint to resolve extension+domain → user UUID | *(none)* |
-| `RESOLVE_SECRET` | Bearer token for the resolve endpoint | *(none)* |
+| `POSTGREST_RO_DB_URL` | PostgREST read-only API base (e.g. `https://host/api`), shared by the call-server services via `/etc/emak/shared.env`. Used to build `RESOLVE_URL` when that is not set | *(none)* |
+| `POSTGREST_KEY` | PostgREST bearer token, shared via `/etc/emak/shared.env`. Used as `RESOLVE_SECRET` when that is not set | *(none)* |
+| `RESOLVE_URL` | REST endpoint to resolve extension+domain → user UUID. Overrides the one built from `POSTGREST_RO_DB_URL` (`<base>/rpc/resolve_extension_user`) | derived from `POSTGREST_RO_DB_URL`, else *(none)* |
+| `RESOLVE_SECRET` | Bearer token for the resolve endpoint. Overrides `POSTGREST_KEY` | `POSTGREST_KEY`, else *(none)* |
 
 ### Bearer Token Authentication
 

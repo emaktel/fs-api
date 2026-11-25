@@ -24,8 +24,13 @@ var (
 	FSAPI_AUTH_TOKENS = getEnv("FSAPI_AUTH_TOKENS", "")
 	BROADCAST_URL     = getEnv("BROADCAST_URL", "")
 	BROADCAST_SECRET  = getEnv("BROADCAST_SECRET", "")
-	RESOLVE_URL       = getEnv("RESOLVE_URL", "")
-	RESOLVE_SECRET    = getEnv("RESOLVE_SECRET", "")
+
+
+	// The extension-to-user resolve endpoint is a PostgREST RPC on the read-only API and its
+	// bearer is the PostgREST key. They default to the values every call-server service shares
+	// (POSTGREST_RO_DB_URL and POSTGREST_KEY, from /etc/emak/shared.env); RESOLVE_URL and
+	// RESOLVE_SECRET still win when set (the older per-service settings).
+	RESOLVE_URL, RESOLVE_SECRET = resolveConfig(os.Getenv)
 )
 
 // serverWriteTimeout bounds every response; a synchronous originate's

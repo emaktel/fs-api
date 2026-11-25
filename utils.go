@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 )
 
 // Configuration with sane defaults
@@ -12,6 +13,35 @@ func getEnv(key, defaultValue string) string {
 		return value
 	}
 	return defaultValue
+}
+
+// resolveRPCPath is the PostgREST function that maps an extension and domain to the
+// user and domain uuids (see events.go).
+const resolveRPCPath = "/rpc/resolve_extension_user"
+
+// resolveURLFromPostgrest builds the resolve endpoint from the PostgREST read-only API
+// base (POSTGREST_RO_DB_URL, e.g. https://host/api). Empty in, empty out.
+func resolveURLFromPostgrest(roURL string) string {
+	roURL = strings.TrimRight(strings.TrimSpace(roURL), "/")
+	if roURL == "" {
+		return ""
+	}
+	return roURL + resolveRPCPath
+}
+
+// resolveConfig returns the resolve endpoint and its bearer token. RESOLVE_URL and
+// RESOLVE_SECRET win when set; otherwise they come from the PostgREST values the call
+// servers share (POSTGREST_RO_DB_URL, POSTGREST_KEY). get is os.Getenv in production.
+func resolveConfig(get func(string) string) (url, secret string) {
+	url = get("RESOLVE_URL")
+	if url == "" {
+		url = resolveURLFromPostgrest(get("POSTGREST_RO_DB_URL"))
+	}
+	secret = get("RESOLVE_SECRET")
+	if secret == "" {
+		secret = get("POSTGREST_KEY")
+	}
+	return url, secret
 }
 
 // validateUUID accepts only the canonical lowercase form FreeSWITCH gives
