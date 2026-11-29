@@ -554,3 +554,34 @@ func TestEventConnWriterClosesOnFailure(t *testing.T) {
 		t.Fatalf("our side is still open: %v", err)
 	}
 }
+
+// A queue's agents as mod_callcenter reports them on f1-dev: it originates
+// each agent with no session (no originator variable), and joins the one who
+// answers to the caller by uuid_bridge, which gives that leg the caller as
+// its originator caller profile (Other-Type: originator), so mod_xml_cdr
+// writes it no CDR. An agent who never answered keeps none, and writes one.
+func TestOriginatorFromCallerProfile(t *testing.T) {
+	e, _ := testEmitter(t)
+	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public", "variable_cc_side", "member")
+	feed(t, e, evCreate, lcBleg, 2, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot, "variable_cc_side", "agent")
+	feed(t, e, evHangupDone, lcBleg, 3, "variable_emak_call_id", lcRoot, "variable_cc_side", "agent", "Hangup-Cause", "NO_ANSWER")
+	feed(t, e, evCreate, lcBleg2, 4, "Call-Direction", "outbound", "variable_cc_side", "agent")
+	feed(t, e, evAnswer, lcBleg2, 5, "variable_cc_side", "agent")
+	feed(t, e, evBridge, lcRoot, 6, "Bridge-A-Unique-ID", lcRoot, "Bridge-B-Unique-ID", lcBleg2,
+		"Other-Type", "originatee", "Other-Leg-Unique-ID", lcBleg2)
+	feed(t, e, evHangupDone, lcBleg2, 7, "variable_cc_side", "agent", "Hangup-Cause", "NORMAL_CLEARING",
+		"Other-Type", "originator", "Other-Leg-Unique-ID", lcRoot)
+	last := map[string]legChange{}
+	for _, c := range queued(e) {
+		last[c.Leg] = c
+	}
+	if got := last[lcBleg2].Info.Originator; got != lcRoot {
+		t.Fatalf("the answering agent's originator %q, want the caller's leg", got)
+	}
+	if got := last[lcBleg].Info.Originator; got != "" {
+		t.Fatalf("an agent who never answered has originator %q", got)
+	}
+	if got := last[lcRoot].Info.Originator; got != "" {
+		t.Fatalf("the caller's leg (originatee) has originator %q", got)
+	}
+}

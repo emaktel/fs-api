@@ -115,10 +115,11 @@ type legInfo struct {
 	CCQueue           optString `json:"cc_queue"`
 	CCSide            optString `json:"cc_side"`
 	LoopbackPeer      optString `json:"loopback_peer"`
-	// Originator is the channel FreeSWITCH originated this leg from (a
-	// bridge's b-leg); null for a leg that came in. With log-b-leg off,
-	// mod_xml_cdr writes no CDR for such a leg, which the record's due rule
-	// must not wait for.
+	// Originator is the channel FreeSWITCH holds as this leg's originator
+	// (a bridge's b-leg: originated from another channel, or joined to one
+	// by uuid_bridge, as mod_callcenter joins the agent who answers); null
+	// for a leg that came in. With log-b-leg off, mod_xml_cdr writes no CDR
+	// for such a leg, which the record's due rule must not wait for.
 	Originator optString `json:"originator"`
 	CreatedAt  optMicros `json:"created_at"`
 	AnsweredAt optMicros `json:"answered_at"`
@@ -217,10 +218,23 @@ func infoFrom(get fieldGetter) legInfo {
 		CCQueue:           str("variable_cc_queue"),
 		CCSide:            str("variable_cc_side"),
 		LoopbackPeer:      str("variable_other_loopback_leg_uuid"),
-		Originator:        str("variable_originator"),
+		Originator:        optString(truncUTF8(originatorOf(get), maxInfoBytes)),
 		CreatedAt:         micros(get("Caller-Channel-Created-Time")),
 		AnsweredAt:        micros(get("Caller-Channel-Answered-Time")),
 	}
+}
+
+// originatorOf is the leg's originator as mod_xml_cdr tests it (the
+// channel's originator caller profile, reported as Other-Type: originator),
+// else the originator variable an originate sets: uuid_bridge sets the
+// profile on the leg it joins, and no variable.
+func originatorOf(get fieldGetter) string {
+	if get("Other-Type") == "originator" {
+		if other := get("Other-Leg-Unique-ID"); other != "" {
+			return other
+		}
+	}
+	return get("variable_originator")
 }
 
 // bridgeVariable names the leg a channel is bridged to while it is, and is

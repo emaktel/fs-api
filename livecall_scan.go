@@ -9,7 +9,7 @@ var scannedFields = map[string]struct{}{}
 func init() {
 	for _, name := range []string{
 		"Event-Name", "Event-Subclass", "Core-UUID", "FreeSWITCH-Hostname", "Event-Sequence", "Event-Date-Timestamp",
-		"Unique-ID", "Other-Leg-Unique-ID", "Bridge-A-Unique-ID", "Bridge-B-Unique-ID", "Call-Direction",
+		"Unique-ID", "Other-Leg-Unique-ID", "Other-Type", "Bridge-A-Unique-ID", "Bridge-B-Unique-ID", "Call-Direction",
 		"Answer-State", "Channel-Call-State", "Channel-Name", "Application", "Application-Data", "Hangup-Cause",
 		"Caller-Context", "Caller-Caller-ID-Number", "Caller-Caller-ID-Name", "Caller-Destination-Number",
 		"Caller-Callee-ID-Number", "Caller-Callee-ID-Name", "Caller-Channel-Created-Time", "Caller-Channel-Answered-Time",
