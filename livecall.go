@@ -132,10 +132,6 @@ type legChange struct {
 
 	stream string
 	host   string
-	// unseen: the box first saw this leg mid-call (it reconnected), and
-	// routed: the leg's own state shows a routing step already taken.
-	unseen bool
-	routed bool
 }
 
 type snapshotLeg struct {
@@ -523,13 +519,9 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 	if seq > st.lastSeq {
 		st.lastSeq = seq
 	}
-	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: infoFrom(get), unseen: !known && name != evCreate}
+	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: infoFrom(get)}
 	ch.Info.FirstContext = st.firstContext
 	st.info = ch.Info
-	if ch.unseen {
-		_, routingApp := keptApp(string(next.App), string(next.AppData))
-		ch.routed = routingApp || next.BridgedTo != ""
-	}
 	next.Transfer = ""
 	st.facts = next
 	if name == evHangupDone {
@@ -588,10 +580,13 @@ func (e *liveCallEmitter) callOf(get fieldGetter, leg string, st *legState) stri
 func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 	g := e.gates[ch.Call]
 	isRoot := ch.Leg == ch.Call
-	// A root created by an inbound call waits for its routing step, also
-	// when the box first sees it mid-call (it reconnected) before it routed.
-	// One originated through the API carries its account from the start.
-	if g == nil && isRoot && direction == "inbound" && (ch.Event == evCreate || (ch.unseen && !ch.routed)) {
+	// A root created by an inbound call waits for its routing step. One the
+	// box first meets mid-call (it reconnected) doesn't: the connect's
+	// snapshot already sent it if it had routed, and its state can no longer
+	// show a routing step it took before (a bridge since ended), so holding
+	// it would drop its hangup. One originated through the API carries its
+	// account from the start.
+	if g == nil && isRoot && ch.Event == evCreate && direction == "inbound" {
 		g = &callGate{created: e.now()}
 		e.gates[ch.Call] = g
 	}

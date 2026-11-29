@@ -293,22 +293,20 @@ func TestGateReleasesWithSettledIdentity(t *testing.T) {
 	}
 }
 
-// After a reconnect the box first meets an unrouted inbound root mid-call;
-// it still waits for its routing step. One already bridged does not.
-func TestGateAfterReconnect(t *testing.T) {
+// After a reconnect the box first meets a call mid-call, here after its
+// bridge has ended: nothing in its state shows the routing step it took, and
+// its legs' ends must still reach the database (on f1, a call live at the
+// deploy stayed answered when they were held).
+func TestReconnectNeverHoldsACall(t *testing.T) {
 	e, _ := testEmitter(t)
-	feed(t, e, evAnswer, lcRoot, 1, "Call-Direction", "inbound", "Answer-State", "answered", "variable_current_application", "playback")
-	if n := len(queued(e)); n != 0 {
-		t.Fatalf("an unrouted root seen mid-call sent %d changes", n)
-	}
-	feed(t, e, evExecute, lcRoot, 2, "Call-Direction", "inbound", "Application", "callcenter", "Application-Data", "q%40acme")
-	if got := events(queued(e)); got != "CHANNEL_ANSWER:01 CHANNEL_EXECUTE:01" {
+	feed(t, e, evUnbridge, lcRoot, 1, "Call-Direction", "inbound", "Answer-State", "answered", "variable_current_application", "hangup")
+	feed(t, e, evHangupDone, lcBleg, 2, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot)
+	feed(t, e, evHangupDone, lcRoot, 3, "Call-Direction", "inbound")
+	if got := events(queued(e)); got != "CHANNEL_UNBRIDGE:01 CHANNEL_HANGUP_COMPLETE:02 CHANNEL_HANGUP_COMPLETE:01" {
 		t.Fatalf("got %s", got)
 	}
-	e2, _ := testEmitter(t)
-	feed(t, e2, evHold, lcOther, 5, "Call-Direction", "inbound", "Answer-State", "answered", "variable_bridge_to", lcBleg)
-	if n := len(queued(e2)); n != 1 {
-		t.Fatalf("a routed root seen mid-call was held: %d", n)
+	if len(e.gates) != 0 {
+		t.Fatalf("%d gates", len(e.gates))
 	}
 }
 
