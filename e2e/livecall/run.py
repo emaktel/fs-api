@@ -22,7 +22,7 @@ from pathlib import Path
 
 import harness as H
 import topology as T
-from remote import fs_cli, ssh
+from remote import fs_cli, sql, ssh
 
 A, B = T.A["uuid"], T.B["uuid"]
 RECORD_WINDOW_SEC = 10.0  # design §3: typically 2 to 5 s after the hang-up; flagged above this
@@ -37,12 +37,15 @@ def case(cid, title, internal=False):
 
 
 class Expect:
-    """What one view should show. statuses/events None = not asserted; events [] = none at all."""
+    """What one view should show. statuses/events None = not asserted; events [] = none at all.
+    absent: the picked call is noise (design §12: a call another call's bridge joined): no view, no record.
+    record_extra: endpoints the record lists beyond the live participants (its CDRs name them)."""
 
     def __init__(self, account=A, role="receiving", statuses=None, events=None, answered_by="any", outcome=None,
-                 pick=None, caller=None, rung=None, note=""):
+                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=()):
         self.account, self.role, self.statuses, self.events = account, role, statuses, events
         self.answered_by, self.outcome, self.pick, self.caller, self.rung, self.note = answered_by, outcome, pick, caller, rung, note
+        self.absent, self.record_extra = absent, set(record_extra)
 
 
 # ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -169,7 +172,8 @@ def c10(lab):
     lab.state(c, "CONFIRMED", 30)
     time.sleep(2)
     lab.op("hangup", call=c)
-    return [Expect(statuses=["ringing", "answered", "ended"], events=[], answered_by="107", outcome="answered", caller="a101")]
+    return [Expect(statuses=["ringing", "answered", "ended"], events=[], answered_by="107", outcome="answered", caller="a101",
+                   record_extra={"a106"}, note="the record also lists the forwarding extension, from its CDRs")]
 
 
 @case("c11", "IVR menu -> queue -> agent answers")
@@ -378,9 +382,9 @@ def c21(lab):
     return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
                    events=["call.ringing", "call.answered", "call.held", "call.resumed", "call.transferred"], answered_by="101",
                    outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a101", "a102"},
-                   note="the outside call continues with 102 after the transfer"),
-            Expect(statuses=["ringing", "answered", "ended"], events=[], answered_by="102", outcome="answered", caller="a101",
-                   pick=lambda roots: first_internal(roots), rung={"a102"}, note="the consultation call (internal)")]
+                   note="the outside call continues with 102 after the transfer: it keeps caller, transferring phone and target"),
+            Expect(pick=lambda roots: first_internal(roots), absent=True,
+                   note="the consultation call is joined into the original call: noise, no view, no record")]
 
 
 @case("c22", "attended transfer: consult 102, then cancel and resume")
@@ -507,9 +511,10 @@ def c29(lab):
     lab.state(p, "CONFIRMED", 15)
     time.sleep(3)
     lab.op("hangup", call=c)
-    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="101",
+    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered", "call.transferred"], answered_by="101",
                    outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a101"},
-                   note="102's pickup is its own root (a feature code), bridged to the parked caller")]
+                   note="101 parks it with a blind transfer (REFER, so call.transferred); 102's pickup is its own root "
+                        "(a feature code), bridged to the parked caller")]
 
 
 @case("c30", "intercept a ringing extension (**102 from 101)")
@@ -522,9 +527,9 @@ def c30(lab):
     lab.state(p, "CONFIRMED", 15)
     time.sleep(3)
     lab.op("hangup", call=c)
-    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="any",
-                   outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a102"},
-                   note="101 answers it through intercept")]
+    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"],
+                   outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a102", "a101"}, answered_by="101",
+                   note="101 answers it through intercept: the picker is a participant")]
 
 
 @case("c31", "group pickup (*8 from 103 while 102 rings)")
@@ -537,9 +542,9 @@ def c31(lab):
     lab.state(p, "CONFIRMED", 15)
     time.sleep(3)
     lab.op("hangup", call=c)
-    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="any",
-                   outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a102"},
-                   note="103 answers it through group pickup")]
+    return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"],
+                   outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a102", "a103"}, answered_by="103",
+                   note="103 answers it through group pickup: the picker is a participant")]
 
 
 @case("c32", "eavesdrop (*33101 from 103) on an answered call")
@@ -663,6 +668,17 @@ def check_view(lab, cid, exp, root, started, findings):
         if not ok:
             findings.append(f"{cid} {exp.role}@{'A' if exp.account == A else 'B'}: {name}: {detail}")
 
+    if exp.absent:
+        time.sleep(15)  # the record would be due within the window
+        # Read the database: a noise call's views go with no push for the observer to see.
+        state = sql(f"select (select count(*) from calls_private.live_calls where root = '{root['root']}') || '|' || "
+                    f"coalesce((select string_agg(how, ',') from calls_private.live_call_shadow where root = '{root['root']}'), '')")
+        views, kept = state.split("|")
+        chk("no live view (noise)", views == "0", f"{views} live views")
+        chk("kept as noise", kept == "noise", f"live_call_shadow: {kept or 'nothing'}")
+        chk("no record (noise)", not H.db_record(root["root"]), "a call_records row exists for the noise call")
+        return res
+
     views = [v for s in root["snaps"] for v in s["views"] if v["account_id"] == exp.account and v["role"] == exp.role]
     if not views:
         chk("view exists", False, f"no {exp.role} view for the account")
@@ -746,8 +762,13 @@ def check_view(lab, cid, exp, root, started, findings):
     if exp.outcome:
         chk("outcome", rec["status"] == exp.outcome, f"record {rec['status']}, want {exp.outcome}")
     rec_users = set(rec["participant_users"])
-    chk("record participants = live", rec_users == got,
-        f"record {sorted(lab.user_name.get(u, u) for u in rec_users)}, live {sorted(lab.user_name.get(u, u) for u in got)}")
+    rec_want = got | {lab.users[n] for n in exp.record_extra}
+    chk("record participants = live", rec_users == rec_want,
+        f"record {sorted(lab.user_name.get(u, u) for u in rec_users)}, want {sorted(lab.user_name.get(u, u) for u in rec_want)}")
+    if exp.role == "placing":
+        # A caller-side record has no legs, by design (§12, PD-84): its legs are compared with nothing.
+        chk("caller-side record has no legs", not rec["leg_uuids"] and rec["leg_count"] == 0, f"{rec['leg_count']} legs")
+        return res
     live_legs = {g["leg"] for s in root["snaps"] for g in s["legs"] if not (g["chan"] or "").startswith("loopback/") and not g["relay"]}
     with_cdr = H.db_legs_with_cdr(live_legs)
     res["record"]["live_legs"] = len(live_legs)
@@ -787,7 +808,8 @@ def run_case(lab, cid, title, fn, internal):
     for exp in expects:
         root = exp.pick(roots) if exp.pick else (roots[0] if roots else None)
         if root is None:
-            findings.append(f"{cid}: no live call seen for {exp.role}@{'A' if exp.account == A else 'B'}")
+            if not exp.absent:  # a noise call may never have had a view
+                findings.append(f"{cid}: no live call seen for {exp.role}@{'A' if exp.account == A else 'B'}")
             continue
         v = check_view(lab, cid, exp, root, started, findings)
         v["note"] = exp.note
