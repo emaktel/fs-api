@@ -315,7 +315,9 @@ type legState struct {
 }
 
 // callGate holds an unrouted root's changes (and its other legs') until
-// its first routing step.
+// its first routing step or its answer, whichever comes first. An answered
+// call is being handled (a fax received, a feature code's prompts) and the
+// record will list it; by then the DID route has set its account.
 type callGate struct {
 	released bool
 	held     []*legChange
@@ -599,7 +601,7 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 		if rootEnded {
 			delete(e.gates, ch.Call)
 		}
-	case routing:
+	case routing || ch.Facts.Answered:
 		g.released = true
 		e.settleHeld(g.held)
 		for _, held := range g.held {

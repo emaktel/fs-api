@@ -256,7 +256,7 @@ func TestChangeJSONShape(t *testing.T) {
 func TestGateHoldsRootUntilRoutingStep(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
-	feed(t, e, evAnswer, lcRoot, 2)
+	feed(t, e, evProgress, lcRoot, 2)
 	feed(t, e, evExecute, lcRoot, 3, "Application", "transfer", "Application-Data", "101%20XML%20acme.example.com")
 	if n := len(queued(e)); n != 0 {
 		t.Fatalf("%d changes left the gate before routing", n)
@@ -264,7 +264,7 @@ func TestGateHoldsRootUntilRoutingStep(t *testing.T) {
 	feed(t, e, evExecute, lcRoot, 4, "Application", "ivr", "Application-Data", "015e35e6-1d21-4118-8a18-818f8696b6ff", "variable_emak_call_id", lcRoot)
 	feed(t, e, evCreate, lcBleg, 5, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot)
 	got := queued(e)
-	if events(got) != "CHANNEL_CREATE:01 CHANNEL_ANSWER:01 CHANNEL_EXECUTE:01 CHANNEL_EXECUTE:01 CHANNEL_CREATE:02" {
+	if events(got) != "CHANNEL_CREATE:01 CHANNEL_PROGRESS:01 CHANNEL_EXECUTE:01 CHANNEL_EXECUTE:01 CHANNEL_CREATE:02" {
 		t.Fatalf("released order = %s", events(got))
 	}
 	for i := 1; i < len(got); i++ {
@@ -279,7 +279,7 @@ func TestGateHoldsRootUntilRoutingStep(t *testing.T) {
 func TestGateReleasesWithSettledIdentity(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
-	feed(t, e, evAnswer, lcRoot, 2, "Caller-Context", "public")
+	feed(t, e, evProgress, lcRoot, 2, "Caller-Context", "public")
 	feed(t, e, evExecute, lcRoot, 3, "Application", "bridge", "Application-Data", "user%2F101",
 		"Caller-Context", "acme.example.com", "variable_domain_name", "acme.example.com")
 	got := queued(e)
@@ -320,6 +320,29 @@ func TestCallChangeIsAChange(t *testing.T) {
 	got := queued(e)
 	if len(got) != 3 || got[2].Call != lcOther {
 		t.Fatalf("changes %s", events(got))
+	}
+}
+
+// An answered call is sent even when no routing step comes: a fax received
+// (answer, then rxfax) or a feature code, which the record lists too.
+func TestGateReleasesOnAnswer(t *testing.T) {
+	e, _ := testEmitter(t)
+	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
+	feed(t, e, evExecute, lcRoot, 2, "Application", "transfer", "Application-Data", "667%20XML%20acme.example.com")
+	if n := len(queued(e)); n != 0 {
+		t.Fatalf("%d changes before the answer", n)
+	}
+	feed(t, e, evAnswer, lcRoot, 3, "Caller-Context", "acme.example.com", "variable_domain_name", "acme.example.com")
+	feed(t, e, evHangupDone, lcRoot, 4)
+	got := queued(e)
+	if events(got) != "CHANNEL_CREATE:01 CHANNEL_EXECUTE:01 CHANNEL_ANSWER:01 CHANNEL_HANGUP_COMPLETE:01" {
+		t.Fatalf("changes %s", events(got))
+	}
+	if got[0].Info.DomainName != "acme.example.com" {
+		t.Fatalf("released with domain %q", got[0].Info.DomainName)
+	}
+	if e.stats.counters["gate_never_routed"] != 0 {
+		t.Fatalf("counters %v", e.stats.counters)
 	}
 }
 
