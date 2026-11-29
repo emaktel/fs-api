@@ -90,6 +90,8 @@ The API can be configured using environment variables. If environment variables 
 | `POSTGREST_KEY` | PostgREST bearer token, shared via `/etc/emak/shared.env`. Used as `RESOLVE_SECRET` when that is not set | *(none)* |
 | `RESOLVE_URL` | REST endpoint to resolve extension+domain → user UUID. Overrides the one built from `POSTGREST_RO_DB_URL` (`<base>/rpc/resolve_extension_user`) | derived from `POSTGREST_RO_DB_URL`, else *(none)* |
 | `RESOLVE_SECRET` | Bearer token for the resolve endpoint. Overrides `POSTGREST_KEY` | `POSTGREST_KEY`, else *(none)* |
+| `LIVE_CALL_EMITTER` | `on` runs the live call state emitter (see [Live call state emitter](#live-call-state-emitter)); `off` or unset leaves it off. Set it in `/etc/emak/fs-api.env`; any other value is logged as an error and the emitter stays off | `off` |
+| `POSTGREST_RW_DB_URL` | PostgREST read-write API base, shared via `/etc/emak/shared.env`. The emitter posts its batches to `<base>/rpc/live_call_ingest` with `POSTGREST_KEY` | *(none)* |
 
 ### Bearer Token Authentication
 
@@ -1179,6 +1181,23 @@ The resolve endpoint is called with `{ "p_extension": "101", "p_domain_name": "e
 
 For calls initiated via `/v1/calls/originate`, fs-api tracks the call UUID and forwards all ESL events (CHANNEL_CREATE, CHANNEL_ANSWER, CHANNEL_BRIDGE, CHANNEL_HANGUP, CHANNEL_DESTROY) as `call_event` messages to the originating user.
 
+## Live call state emitter
+
+With `LIVE_CALL_EMITTER=on`, fs-api reports every call's legs to the database, which keeps the live call table the apps and the v2 API read (design: `docs/live-call-state.md` in emaktel/fusion-svelte, §2). It runs beside the broadcasts above, which are unchanged.
+
+- **Filter.** The event connection also subscribes to progress, unbridge, hold, `CHANNEL_EXECUTE`, `CHANNEL_HANGUP_COMPLETE` and the `sofia::transferor` / `transferee` events. Each event becomes at most one leg change, only when one of the leg's facts changes (answered, progress, bridged to, held, the application among bridge, ivr, callcenter, conference, voicemail, socket, transfer and FusionPBX's voicemail, ring group and survey Lua apps, ended). A change carries the leg's whole state and its identifying fields. ESL `filter` lines on the event connection keep the `CHANNEL_EXECUTE` of every other application inside FreeSWITCH (most of the stream: every `set` and `export` a dialplan runs), and a Lua application that changes no fact is dropped before it is parsed. An event the broadcasts don't take is read with a scan of the headers the emitter uses, not the full parse.
+- **Order.** The read loop appends each change before handing the event to any goroutine, so the queue holds the stream's order.
+- **Account gate.** An inbound root's changes, and its other legs', wait until its first routing step (a bridge, or one of the applications above other than transfer). A call that never routes (a scanner's INVITE, an unassigned number) is never sent. A call originated through the API is not gated.
+- **Queue and sender.** In memory, at most 3,000 changes. One batch in flight, 200 ms after its oldest change or at 200 changes. A 2xx acknowledges it. A `400` with SQLSTATE `22023` (the ingest refusing a malformed batch, our bug) is dropped and logged with `ALERT`. Anything else is retried with backoff from 200 ms to 5 s, with an `ALERT` line after a minute of failures. Changes older than 60 s are discarded, and so is the oldest change when the queue is full; a snapshot then repairs the state. An empty batch every 30 s is the heartbeat.
+- **Snapshots** run on every event-connection connect and after a discard. The box fires a `CUSTOM emak::live_call_watermark` event; its `Event-Sequence` is the watermark and its place in the stream is the snapshot's place in the queue. It then lists the channels on its own ESL connection (`show channels as json`, `uuid_dump` per channel) and sends them in parts, the last marked final.
+- **Shutdown.** On SIGTERM fs-api stops reading and sends what is queued for up to 5 s before it exits.
+
+**Turn it off on a box** without a deploy: set `LIVE_CALL_EMITTER=off` in `/etc/emak/fs-api.env` and `systemctl restart fs-api`. The subscription then goes back to the five broadcast events.
+
+**Logs.** Every line starts with `[LiveCall]`. Once a minute there is one report line: events read and kept by name, `lag`, from FreeSWITCH's `Event-Date-Timestamp` to the read loop finishing with the event, and `loop`, the read loop's own part from reading the frame (p50, p99, max; FreeSWITCH's stamp clock runs up to about 20 ms behind the system's and its event socket delivers in ticks of about 20 ms, so `lag` has a floor of its own and `loop` is what fs-api spends), queue depth, batches (ok, refused, retried, latency), fs-api's CPU (percent of one core) and resident memory, and counters (`seq_not_increasing`, `leg_seq_not_increasing`, `gate_*`, `discarded_*`, `snapshots`). The lines hold counts and timings only, never a number, a name or a caller ID. Watch them with `journalctl -u fs-api | grep LiveCall`.
+
+**Budget.** On a call server the emitter must stay under 5 % of one core and 100 MB, cause no `Event queue is full` or listener-killed line in FreeSWITCH's log, and keep the read loop from waiting (§9 of the design; `loop` p99 under 10 ms).
+
 ## Architecture
 
 ### Technology Stack
@@ -1192,6 +1211,7 @@ For calls initiated via `/v1/calls/originate`, fs-api tracks the call UUID and f
 ├── main.go           # Server initialization, routing, and configuration
 ├── handlers.go       # Call control endpoint handlers
 ├── events.go         # ESL event subscriber, ring detection, lifecycle tracking
+├── livecall*.go      # Live call state emitter: filter and gate, queue, sender, snapshots, stats
 ├── cc_handlers.go    # Callcenter endpoint handlers (queues, agents, tiers)
 ├── cc_parser.go      # Pipe-delimited output parser for mod_callcenter
 ├── cc_types.go       # Callcenter request/response types

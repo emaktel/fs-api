@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -173,6 +174,9 @@ type EventSubscriber struct {
 	httpClient *http.Client
 	// retryBaseDelay is the broadcast backoff base (a field so tests can shrink it).
 	retryBaseDelay time.Duration
+
+	// live is the live call state emitter, nil when it is off.
+	live *liveCallEmitter
 }
 
 // EventSubscriberConfig holds configuration for the event subscriber.
@@ -186,6 +190,8 @@ type EventSubscriberConfig struct {
 
 	ResolveURL    string
 	ResolveSecret string
+
+	Live *liveCallEmitter
 }
 
 func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
@@ -205,6 +211,7 @@ func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
 		reconnectDelay:  5 * time.Second,
 		httpClient:      &http.Client{Timeout: 5 * time.Second},
 		retryBaseDelay:  defaultBroadcastRetryBaseDelay,
+		live:            cfg.Live,
 	}
 }
 
@@ -269,8 +276,15 @@ func (es *EventSubscriber) Start(ctx context.Context) {
 	}
 }
 
-// eventSubscription is the `event plain` command sent on the event connection.
+// eventSubscription is the `event plain` command sent on the event
+// connection when the live call emitter is off (liveCallSubscription when on).
 const eventSubscription = "event plain CHANNEL_CREATE CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_BRIDGE CHANNEL_DESTROY"
+
+// legacyEvents are the events handleEvent's broadcasts take: the emitter's
+// wider subscription must not change what they forward.
+var legacyEvents = map[string]bool{
+	"CHANNEL_CREATE": true, "CHANNEL_ANSWER": true, "CHANNEL_HANGUP": true, "CHANNEL_BRIDGE": true, "CHANNEL_DESTROY": true,
+}
 
 // connect runs one event connection until it ends, returning nil only on shutdown.
 //
@@ -297,18 +311,35 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 	defer stop()
 	log.Println("[Events] ESL event connection established")
 
-	if err := eslCommand(conn, eventSubscription); err != nil {
+	subscription := eventSubscription
+	if es.live != nil {
+		subscription = liveCallSubscription
+	}
+	if err := eslCommand(conn, subscription); err != nil {
 		return fmt.Errorf("event subscription failed: %w", err)
+	}
+	if es.live != nil {
+		for _, filter := range liveCallFilters() {
+			if err := eslCommand(conn, filter); err != nil {
+				return fmt.Errorf("%s failed: %w", filter, err)
+			}
+		}
 	}
 	setupCancel()
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return fmt.Errorf("clear deadline: %w", err)
 	}
-	log.Println("[Events] Subscribed to CHANNEL_CREATE, CHANNEL_ANSWER, CHANNEL_HANGUP, CHANNEL_BRIDGE, CHANNEL_DESTROY")
+	log.Printf("[Events] Subscribed: %s", strings.TrimPrefix(subscription, "event plain "))
 
+	writer := &eventConnWriter{conn: conn, timeout: es.eventProbe.timeout}
 	probeCtx, probeCancel := context.WithCancel(ctx)
 	defer probeCancel()
-	go es.probeEventConn(probeCtx, conn)
+	go es.probeEventConn(probeCtx, writer)
+	if es.live != nil {
+		es.live.connected()
+		go es.live.markers.serve(probeCtx, writer.send)
+		es.live.markers.request()
+	}
 
 	idle := es.eventProbe.interval + es.eventProbe.timeout
 	for {
@@ -329,16 +360,40 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 		}
 		switch ct := hdr.Get("Content-Type"); ct {
 		case "text/event-plain":
+			readAt := time.Now()
+			if es.live != nil {
+				if es.live.skipRaw(body, readAt) {
+					continue
+				}
+				if !legacyEvents[rawHeader(body, "Event-Name")] {
+					es.live.observe(scanFields(body), readAt)
+					continue
+				}
+			}
 			event, err := parsePlainEvent(body)
 			if err != nil {
 				log.Printf("[Events] Unparseable ESL event: %v", err)
 				continue
 			}
-			go es.handleEvent(event)
+			// The emitter appends before any goroutine, so its queue keeps the stream's order.
+			if es.live != nil {
+				es.live.observe(eventFields(event.Headers), readAt)
+			}
+			if legacyEvents[event.Headers.Get("Event-Name")] {
+				go es.handleEvent(event)
+			}
 		case "text/disconnect-notice":
 			return fmt.Errorf("FreeSWITCH sent a disconnect-notice")
 		case "api/response":
 			// A probe reply; receiving it already renewed the read deadline.
+			if es.live != nil {
+				es.live.sweep()
+			}
+		case "command/reply":
+			// The snapshot marker's sendevent.
+			if reply := hdr.Get("Reply-Text"); !strings.HasPrefix(reply, "+OK") {
+				log.Printf("[Events] FreeSWITCH refused a command on the event connection: %s", reply)
+			}
 		default:
 			log.Printf("[Events] Ignoring unexpected ESL frame %q on the event connection", ct)
 		}
@@ -348,7 +403,7 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 // probeEventConn writes `api status` every eventProbe.interval. The replies
 // are consumed by connect's read loop; a write that fails closes the
 // connection so the read loop ends.
-func (es *EventSubscriber) probeEventConn(ctx context.Context, conn net.Conn) {
+func (es *EventSubscriber) probeEventConn(ctx context.Context, w *eventConnWriter) {
 	ticker := time.NewTicker(es.eventProbe.interval)
 	defer ticker.Stop()
 	for {
@@ -356,13 +411,8 @@ func (es *EventSubscriber) probeEventConn(ctx context.Context, conn net.Conn) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			err := conn.SetWriteDeadline(time.Now().Add(es.eventProbe.timeout))
-			if err == nil {
-				_, err = io.WriteString(conn, "api status\n\n")
-			}
-			if err != nil {
+			if err := w.send("api status"); err != nil {
 				log.Printf("[Events] ESL event connection probe failed: %v; closing it to reconnect", err)
-				conn.Close()
 				return
 			}
 		}

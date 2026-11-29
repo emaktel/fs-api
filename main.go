@@ -25,7 +25,6 @@ var (
 	BROADCAST_URL     = getEnv("BROADCAST_URL", "")
 	BROADCAST_SECRET  = getEnv("BROADCAST_SECRET", "")
 
-
 	// The extension-to-user resolve endpoint is a PostgREST RPC on the read-only API and its
 	// bearer is the PostgREST key. They default to the values every call-server service shares
 	// (POSTGREST_RO_DB_URL and POSTGREST_KEY, from /etc/emak/shared.env); RESOLVE_URL and
@@ -44,6 +43,20 @@ func main() {
 	channelDumps := newESLSerialClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
 	handler := NewAPIHandler(ESL_HOST, ESL_PORT, ESL_PASSWORD, channelDumps)
 
+	// The live call state emitter (fusion-svelte docs/live-call-state.md §2),
+	// beside the broadcasts until the app switches to it.
+	var live *liveCallEmitter
+	liveCfg, liveOn, err := liveCallConfigFrom(os.Getenv)
+	switch {
+	case err != nil:
+		log.Printf("[LiveCall] ERROR: %v; the emitter is off", err)
+	case liveOn:
+		live = newLiveCallEmitter(liveCfg, ESL_HOST, ESL_PORT, ESL_PASSWORD)
+		log.Printf("[LiveCall] Emitter on: sending to %s%s", strings.TrimRight(liveCfg.ingestBase, "/"), ingestRPCPath)
+	default:
+		log.Printf("[LiveCall] Emitter off (LIVE_CALL_EMITTER is not on)")
+	}
+
 	eventSub := NewEventSubscriber(EventSubscriberConfig{
 		ESLHost:         ESL_HOST,
 		ESLPort:         ESL_PORT,
@@ -52,6 +65,7 @@ func main() {
 		BroadcastSecret: BROADCAST_SECRET,
 		ResolveURL:      RESOLVE_URL,
 		ResolveSecret:   RESOLVE_SECRET,
+		Live:            live,
 	})
 	handler.eventSubscriber = eventSub
 
@@ -158,6 +172,10 @@ func main() {
 	// Start event subscriber in background
 	eventsCtx, eventsCancel := context.WithCancel(context.Background())
 	go eventSub.Start(eventsCtx)
+	liveStop := make(chan struct{})
+	if live != nil {
+		live.start(liveStop)
+	}
 
 	// Periodic cleanup of stale call registrations
 	go func() {
@@ -187,6 +205,11 @@ func main() {
 
 	log.Println("Shutting down server...")
 	eventsCancel()
+	if live != nil {
+		// Reading has stopped; the queue drains for at most 5 s.
+		close(liveStop)
+		live.wait()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

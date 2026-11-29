@@ -22,6 +22,9 @@ type fakeFreeSWITCH struct {
 	// handleAPI answers one api command on connection connNo (1-based). It
 	// writes zero or more frames to conn and returns true to close it.
 	handleAPI func(connNo int, cmd string, conn net.Conn) bool
+	// handleSendEvent answers a `sendevent` (its header lines after the
+	// first); nil fails the test.
+	handleSendEvent func(connNo int, headers []string, conn net.Conn)
 
 	mu      sync.Mutex
 	accepts int
@@ -89,7 +92,7 @@ func (fs *fakeFreeSWITCH) serve(connNo int, conn net.Conn) {
 	}
 	tp := textproto.NewReader(bufio.NewReader(conn))
 	for {
-		cmd, err := readCommand(tp)
+		cmd, lines, err := readCommand(tp)
 		if err != nil {
 			fs.closedByPeer <- connNo
 			return
@@ -104,12 +107,16 @@ func (fs *fakeFreeSWITCH) serve(connNo int, conn net.Conn) {
 				return
 			}
 			io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK accepted\n\n")
+		case strings.HasPrefix(cmd, "filter "):
+			io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK filter added\n\n")
 		case strings.HasPrefix(cmd, "event "):
 			io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK event listener enabled plain\n\n")
 			fs.subscribed <- connNo
 		case cmd == "exit":
 			io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK bye\n\n")
 			return
+		case strings.HasPrefix(cmd, "sendevent ") && fs.handleSendEvent != nil:
+			fs.handleSendEvent(connNo, lines, conn)
 		case strings.HasPrefix(cmd, "api "):
 			if fs.handleAPI(connNo, strings.TrimPrefix(cmd, "api "), conn) {
 				return
@@ -122,19 +129,21 @@ func (fs *fakeFreeSWITCH) serve(connNo int, conn net.Conn) {
 }
 
 // readCommand reads one ESL command: its first line, then lines up to the blank line.
-func readCommand(tp *textproto.Reader) (string, error) {
+func readCommand(tp *textproto.Reader) (string, []string, error) {
 	first, err := tp.ReadLine()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	var lines []string
 	for {
 		line, err := tp.ReadLine()
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if line == "" {
-			return first, nil
+			return first, lines, nil
 		}
+		lines = append(lines, line)
 	}
 }
 

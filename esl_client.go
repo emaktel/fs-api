@@ -54,6 +54,16 @@ type eslConn struct {
 	net.Conn
 	rd *bufio.Reader
 	in *countingReader
+	// maxBody overrides maxESLBody for a connection whose replies are
+	// known to be larger (the live-call snapshot's channel list).
+	maxBody int64
+}
+
+func (c *eslConn) bodyLimit() int64 {
+	if c.maxBody > 0 {
+		return c.maxBody
+	}
+	return maxESLBody
 }
 
 // consumed is the number of bytes handed to readers so far (read from the
@@ -239,7 +249,7 @@ func sendAPI(ctx context.Context, conn *eslConn, cmd string) ([]byte, error) {
 	onlyNotices := true
 	for {
 		frameStart := conn.consumed()
-		hdr, body, err := readESLFrame(conn.rd)
+		hdr, body, err := readESLFrameMax(conn.rd, conn.bodyLimit())
 		if err != nil {
 			err = fmt.Errorf("read reply to %s: %w", cmd, err)
 			if onlyNotices && conn.consumed() == frameStart && !isTimeout(err) && isConnClosed(err) {
@@ -348,10 +358,14 @@ func eslCommand(conn *eslConn, cmd string) error {
 }
 
 // readESLFrame reads one ESL frame: MIME-style headers, a blank line, then
-// exactly Content-Length bytes of body. A body over maxESLBody is read and
-// discarded and errOversizedFrame is returned with the headers, so a caller
-// can skip the frame and keep reading.
+// exactly Content-Length bytes of body. A body over maxESLBody (or limit, for
+// readESLFrameMax) is read and discarded and errOversizedFrame is returned
+// with the headers, so a caller can skip the frame and keep reading.
 func readESLFrame(rd *bufio.Reader) (textproto.MIMEHeader, []byte, error) {
+	return readESLFrameMax(rd, maxESLBody)
+}
+
+func readESLFrameMax(rd *bufio.Reader, limit int64) (textproto.MIMEHeader, []byte, error) {
 	hdr, err := textproto.NewReader(rd).ReadMIMEHeader()
 	if err != nil {
 		return nil, nil, err
@@ -364,7 +378,7 @@ func readESLFrame(rd *bufio.Reader) (textproto.MIMEHeader, []byte, error) {
 	if err != nil || n < 0 {
 		return nil, nil, fmt.Errorf("bad Content-Length %q", cl)
 	}
-	if n > maxESLBody {
+	if n > limit {
 		if _, err := io.CopyN(io.Discard, rd, n); err != nil {
 			return nil, nil, err
 		}
