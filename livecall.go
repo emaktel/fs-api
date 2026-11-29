@@ -24,7 +24,7 @@ const (
 	// broadcasts' five events, which stay subscribed until the app switch.
 	liveCallSubscription = "event plain CHANNEL_CREATE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER " +
 		"CHANNEL_BRIDGE CHANNEL_UNBRIDGE CHANNEL_HOLD CHANNEL_UNHOLD CHANNEL_EXECUTE CHANNEL_HANGUP " +
-		"CHANNEL_HANGUP_COMPLETE CHANNEL_DESTROY CUSTOM sofia::transferor sofia::transferee " + watermarkSubclass
+		"CHANNEL_HANGUP_COMPLETE CHANNEL_DESTROY CUSTOM " + watermarkSubclass
 
 	// watermarkSubclass is the marker event the box fires into FreeSWITCH
 	// before a snapshot: its Event-Sequence is the snapshot's watermark, and
@@ -75,7 +75,8 @@ type legFacts struct {
 	AppData     optString `json:"app_data"`
 	Ended       optString `json:"ended"`
 	HangupCause optString `json:"hangup_cause"`
-	// Transfer is a moment, not a state: only the sofia transfer event's change carries it.
+	// Transfer is a moment, not a state: only the change where FreeSWITCH
+	// reports a phone's transfer (REFER) on this leg carries it.
 	Transfer optString `json:"transfer"`
 }
 
@@ -114,8 +115,13 @@ type legInfo struct {
 	CCQueue           optString `json:"cc_queue"`
 	CCSide            optString `json:"cc_side"`
 	LoopbackPeer      optString `json:"loopback_peer"`
-	CreatedAt         optMicros `json:"created_at"`
-	AnsweredAt        optMicros `json:"answered_at"`
+	// Originator is the channel FreeSWITCH originated this leg from (a
+	// bridge's b-leg); null for a leg that came in. With log-b-leg off,
+	// mod_xml_cdr writes no CDR for such a leg, which the record's due rule
+	// must not wait for.
+	Originator optString `json:"originator"`
+	CreatedAt  optMicros `json:"created_at"`
+	AnsweredAt optMicros `json:"answered_at"`
 	// Relay marks a leg that came from our other box (X-EMAK-Call-Id, §3);
 	// that header doesn't exist yet, so no leg is one.
 	Relay bool `json:"relay"`
@@ -211,6 +217,7 @@ func infoFrom(get fieldGetter) legInfo {
 		CCQueue:           str("variable_cc_queue"),
 		CCSide:            str("variable_cc_side"),
 		LoopbackPeer:      str("variable_other_loopback_leg_uuid"),
+		Originator:        str("variable_originator"),
 		CreatedAt:         micros(get("Caller-Channel-Created-Time")),
 		AnsweredAt:        micros(get("Caller-Channel-Answered-Time")),
 	}
@@ -225,9 +232,15 @@ const bridgeVariable = "variable_bridge_to"
 // and is the whole state of a snapshot leg.
 func factsFrom(get fieldGetter) legFacts {
 	f := legFacts{
-		Answered:  get("Answer-State") == "answered",
+		Answered:  get("Answer-State") == "answered" || micros(get("Caller-Channel-Answered-Time")) > 0,
 		Held:      get("Channel-Call-State") == "HELD",
 		BridgedTo: optString(get(bridgeVariable)),
+	}
+	// show channels still lists a channel FreeSWITCH is tearing down. A
+	// snapshot taken then is the state at its watermark, after the hangup
+	// that went out before it: listing the leg open would reopen it.
+	if get("Answer-State") == "hangup" || get("Channel-Call-State") == "HANGUP" {
+		f.Ended, f.HangupCause = "hangup", optString(get("variable_hangup_cause"))
 	}
 	switch {
 	case get("Answer-State") == "early" || get("Channel-Call-State") == "EARLY":
@@ -307,6 +320,9 @@ type legState struct {
 	call         string
 	firstContext optString
 	facts        legFacts
+	// disposition is the leg's transfer_disposition as last seen, so a
+	// transfer is marked once, on the change where it first appears.
+	disposition string
 	// info is the leg's identity as its latest event carried it, which a
 	// change held by the gate takes on release.
 	info     legInfo
@@ -355,8 +371,6 @@ const (
 	evUnhold        = "CHANNEL_UNHOLD"
 	evExecute       = "CHANNEL_EXECUTE"
 	evHangupDone    = "CHANNEL_HANGUP_COMPLETE"
-	evTransferor    = "sofia::transferor"
-	evTransferee    = "sofia::transferee"
 )
 
 // eventName is Event-Name, or the subclass of a CUSTOM event.
@@ -502,13 +516,10 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 		routing = r
 	case evHangupDone:
 		next.Ended, next.HangupCause = "hangup", optString(get("Hangup-Cause"))
-	case evTransferor:
-		next.Transfer = "transferor"
-	case evTransferee:
-		next.Transfer = "transferee"
 	default:
 		return nil, false
 	}
+	next.Transfer = transferMarker(get, st, known)
 	next = next.normalize()
 
 	prevCall := st.call
@@ -535,6 +546,28 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 		return nil, false
 	}
 	return ch, routing
+}
+
+// transferMarker reads a transfer a phone asked for (REFER) from what
+// FreeSWITCH writes on the legs it moved: it raises no event of its own
+// (sofia's transfer events need fire-transfer-events, which no profile sets).
+// Exactly one leg per transfer, the one the REFER came in on, gets
+// transfer_disposition=recv_replace: blind (at its hangup, before the target
+// rings) and attended (as it's taken off hold). The others it writes are the
+// same transfer seen from elsewhere: replaced on the consultation leg, bridge
+// on the target's (f1-dev, FreeSWITCH 1.10.12). A dialplan transfer writes
+// none. A leg first met mid-call keeps what it carries unmarked: that
+// transfer was before the box saw it.
+func transferMarker(get fieldGetter, st *legState, known bool) optString {
+	disposition := get("variable_transfer_disposition")
+	marker := optString("")
+	if known && disposition == "recv_replace" && st.disposition != disposition {
+		marker = "transferor"
+	}
+	if disposition != "" {
+		st.disposition = disposition
+	}
+	return marker
 }
 
 // setPeerBridge records the bridge on its other leg too, which gets no

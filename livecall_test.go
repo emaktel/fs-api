@@ -140,15 +140,15 @@ func TestFilterKeepsOneChangePerFactChange(t *testing.T) {
 	feed(t, e, evHold, lcRoot, 21)
 	feed(t, e, evHold, lcRoot, 22)
 	feed(t, e, evUnhold, lcRoot, 23)
-	feed(t, e, evTransferor, lcRoot, 24)
-	feed(t, e, evUnbridge, lcRoot, 25)
-	feed(t, e, evExecute, lcRoot, 26, "Application", "lua", "Application-Data", "app.lua%20voicemail%20default")
+	feed(t, e, evUnbridge, lcRoot, 25, "variable_transfer_disposition", "recv_replace")
+	feed(t, e, evExecute, lcRoot, 26, "Application", "lua", "Application-Data", "app.lua%20voicemail%20default",
+		"variable_transfer_disposition", "recv_replace")
 	feed(t, e, evExecute, lcRoot, 27, "Application", "lua", "Application-Data", "page.lua")
-	feed(t, e, evHangupDone, lcRoot, 28, "Hangup-Cause", "NORMAL_CLEARING")
+	feed(t, e, evHangupDone, lcRoot, 28, "Hangup-Cause", "NORMAL_CLEARING", "variable_transfer_disposition", "recv_replace")
 
 	got := queued(e)
 	want := "CHANNEL_CREATE:01 CHANNEL_PROGRESS:01 CHANNEL_PROGRESS_MEDIA:01 CHANNEL_ANSWER:01 CHANNEL_EXECUTE:01 CHANNEL_BRIDGE:01 " +
-		"CHANNEL_HOLD:01 CHANNEL_UNHOLD:01 sofia::transferor:01 CHANNEL_UNBRIDGE:01 CHANNEL_EXECUTE:01 CHANNEL_HANGUP_COMPLETE:01"
+		"CHANNEL_HOLD:01 CHANNEL_UNHOLD:01 CHANNEL_UNBRIDGE:01 CHANNEL_EXECUTE:01 CHANNEL_HANGUP_COMPLETE:01"
 	if events(got) != want {
 		t.Fatalf("changes:\n got %s\nwant %s", events(got), want)
 	}
@@ -165,13 +165,13 @@ func TestFilterKeepsOneChangePerFactChange(t *testing.T) {
 	if f := byEvent(6); !f.Held || f.BridgedTo != lcBleg || !f.Answered {
 		t.Fatalf("hold facts are the leg's whole state: %+v", f)
 	}
-	if byEvent(8).Transfer != "transferor" || byEvent(9).Transfer != "" {
-		t.Fatalf("transfer is carried by its own change only: %+v then %+v", byEvent(8), byEvent(9))
+	if byEvent(8).Transfer != "transferor" || byEvent(9).Transfer != "" || byEvent(10).Transfer != "" {
+		t.Fatalf("transfer is carried by its own change only: %+v, %+v, %+v", byEvent(8), byEvent(9), byEvent(10))
 	}
-	if f := byEvent(10); f.App != "lua" || f.AppData != "app.lua voicemail default" || f.BridgedTo != "" {
+	if f := byEvent(9); f.App != "lua" || f.AppData != "app.lua voicemail default" || f.BridgedTo != "" {
 		t.Fatalf("voicemail facts = %+v", f)
 	}
-	if f := byEvent(11); f.Ended != "hangup" || f.HangupCause != "NORMAL_CLEARING" {
+	if f := byEvent(10); f.Ended != "hangup" || f.HangupCause != "NORMAL_CLEARING" {
 		t.Fatalf("hangup facts = %+v", f)
 	}
 	if len(e.legs) != 0 {
@@ -391,6 +391,60 @@ func TestBridgeReachesPeerLeg(t *testing.T) {
 	}
 	if got[3].Facts.BridgedTo != lcRoot || got[5].Facts.BridgedTo != "" {
 		t.Fatalf("b-leg bridged_to: %q then %q", got[3].Facts.BridgedTo, got[5].Facts.BridgedTo)
+	}
+}
+
+// A phone's transfer as FreeSWITCH 1.10.12 reports it on f1-dev (no sofia
+// transfer events): the leg the REFER came in on gets
+// transfer_disposition=recv_replace, once per transfer; the other legs'
+// dispositions (replaced, bridge) and a dialplan transfer (bl_xfer in
+// transfer_source) mark nothing, nor does a leg first met already carrying it.
+func TestTransferFromREFER(t *testing.T) {
+	e, _ := testEmitter(t)
+	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
+	feed(t, e, evExecute, lcRoot, 2, "Application", "transfer", "Application-Data", "101%20XML%20acme",
+		"variable_transfer_source", "1795932521%3Aa17c%3Abl_xfer%3A101%2Facme%2FXML")
+	feed(t, e, evExecute, lcRoot, 3, "Application", "bridge", "Application-Data", "user%2F101%40acme", "variable_emak_call_id", lcRoot)
+	feed(t, e, evCreate, lcBleg, 4, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot, "variable_originator", lcRoot)
+	feed(t, e, evBridge, lcRoot, 5, "Bridge-A-Unique-ID", lcRoot, "Bridge-B-Unique-ID", lcBleg)
+	// Blind: the caller's leg is moved (sip_refer_to), the phone's leg received the REFER.
+	feed(t, e, evUnbridge, lcRoot, 6, "Bridge-A-Unique-ID", lcRoot, "Bridge-B-Unique-ID", lcBleg, "variable_sip_refer_to", "sip%3A102%40acme")
+	feed(t, e, evHangupDone, lcBleg, 7, "variable_emak_call_id", lcRoot, "variable_transfer_disposition", "recv_replace")
+	// Attended, seen from the consultation and the target: no marker.
+	feed(t, e, evCreate, lcBleg2, 8, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot)
+	feed(t, e, evUnbridge, lcBleg2, 9, "variable_emak_call_id", lcRoot, "variable_transfer_disposition", "replaced")
+	feed(t, e, evHangupDone, lcBleg2, 10, "variable_emak_call_id", lcRoot, "variable_transfer_disposition", "bridge")
+	var marks []string
+	for _, c := range queued(e) {
+		if c.Facts.Transfer != "" {
+			marks = append(marks, fmt.Sprintf("%s:%s:%s", c.Event, c.Leg[len(c.Leg)-2:], c.Facts.Transfer))
+		}
+	}
+	if fmt.Sprint(marks) != "[CHANNEL_HANGUP_COMPLETE:02:transferor]" {
+		t.Fatalf("transfer marks %v", marks)
+	}
+	for _, c := range queued(e) {
+		if c.Leg == lcBleg && c.Event == evCreate && c.Info.Originator != lcRoot {
+			t.Fatalf("originator %q", c.Info.Originator)
+		}
+		if c.Leg == lcRoot && c.Info.Originator != "" {
+			t.Fatalf("an a-leg has originator %q", c.Info.Originator)
+		}
+	}
+	// Attended, the REFER's own leg as it's taken off hold; a later change of that leg carries no marker.
+	e2, _ := testEmitter(t)
+	feed(t, e2, evCreate, lcOther, 20, "Call-Direction", "outbound")
+	feed(t, e2, evHold, lcOther, 21)
+	feed(t, e2, evUnhold, lcOther, 22, "variable_transfer_disposition", "recv_replace")
+	feed(t, e2, evHangupDone, lcOther, 23, "variable_transfer_disposition", "recv_replace")
+	got := queued(e2)
+	if len(got) != 4 || got[2].Facts.Transfer != "transferor" || got[3].Facts.Transfer != "" {
+		t.Fatalf("attended: %+v", got)
+	}
+	e3, _ := testEmitter(t)
+	feed(t, e3, evHold, lcOther, 9, "variable_transfer_disposition", "recv_replace", "Answer-State", "answered", "variable_bridge_to", lcBleg)
+	if got := queued(e3); len(got) != 1 || got[0].Facts.Transfer != "" {
+		t.Fatalf("a leg first met mid-call was marked: %+v", got)
 	}
 }
 

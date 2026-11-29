@@ -213,6 +213,72 @@ func TestSnapshotLegs(t *testing.T) {
 	}
 }
 
+// A restart's snapshot can list a channel that already hung up: show
+// channels keeps it while FreeSWITCH tears it down, and its hangup was read
+// before the marker. The snapshot must say it ended, or the ingest, taking
+// the snapshot as the state at its later watermark, reopens it (f1, call
+// a2107326, 2026-11-28).
+func TestSnapshotOfAHangingUpChannel(t *testing.T) {
+	srv := newIngestServer(t)
+	frame := func(name, leg string, seq int64, extra ...string) string {
+		body := eventBody(name, leg, seq, extra...)
+		return fmt.Sprintf("Content-Length: %d\nContent-Type: text/event-plain\n\n%s", len(body), body)
+	}
+	fs := newFakeFreeSWITCH(t, "ClueCon-test", func(_ int, cmd string, conn net.Conn) bool {
+		switch {
+		case cmd == "status":
+			io.WriteString(conn, apiResponseFrame("UP\n"))
+		case cmd == "global_getvar core_uuid":
+			io.WriteString(conn, apiResponseFrame(lcStream))
+		case cmd == "show channels as json":
+			io.WriteString(conn, apiResponseFrame(`{"row_count":1,"rows":[{"uuid":"`+lcRoot+`"}]}`))
+		case cmd == "uuid_dump "+lcRoot+" json":
+			io.WriteString(conn, apiResponseFrame(`{"Unique-ID":"`+lcRoot+`","Call-Direction":"inbound","Answer-State":"hangup",`+
+				`"Channel-Call-State":"HANGUP","Channel-State":"CS_REPORTING","Caller-Channel-Answered-Time":"1795916511211137",`+
+				`"variable_hangup_cause":"NORMAL_CLEARING","variable_bridge_to":"`+lcBleg+`","variable_emak_call_id":"`+lcRoot+`"}`))
+		default:
+			t.Errorf("unexpected api %q", cmd)
+			return true
+		}
+		return false
+	})
+	fs.handleSendEvent = func(_ int, headers []string, conn net.Conn) {
+		nonce := ""
+		for _, h := range headers {
+			if v, ok := strings.CutPrefix(h, watermarkHeader+": "); ok {
+				nonce = v
+			}
+		}
+		io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK\n\n")
+		// The root's hangup is read just before the marker; the dump after the marker still lists it.
+		io.WriteString(conn, frame(evHangupDone, lcRoot, 499, "Call-Direction", "inbound", "Hangup-Cause", "NORMAL_CLEARING"))
+		io.WriteString(conn, frame(watermarkSubclass, "", 500, watermarkHeader, nonce))
+	}
+	host, port := fs.hostPort()
+	live := newLiveCallEmitter(liveCallConfig{ingestBase: srv.URL, key: "k"}, host, port, "ClueCon-test")
+	live.sender.timing = fastTiming()
+	es := NewEventSubscriber(EventSubscriberConfig{ESLHost: host, ESLPort: port, ESLPassword: "ClueCon-test", Live: live})
+	es.eventProbe = probeTiming{interval: 50 * time.Millisecond, timeout: time.Second}
+	stopSender := make(chan struct{})
+	live.start(stopSender)
+	stop := startSubscriber(t, es)
+	defer stop()
+	waitFor(t, "the hangup and the snapshot", func() bool { return len(srv.got()) >= 2 })
+	b := srv.got()
+	if len(b[0].Changes) != 1 || b[0].Changes[0].Facts.Ended != "hangup" {
+		t.Fatalf("first batch %+v", b[0])
+	}
+	snap := b[1].Snapshot
+	if snap == nil || len(snap.Legs) != 1 {
+		t.Fatalf("second batch %+v", b[1])
+	}
+	if f := snap.Legs[0].Facts; f.Ended != "hangup" || f.HangupCause != "NORMAL_CLEARING" || !f.Answered {
+		t.Fatalf("the snapshot lists the hung-up leg as %+v", f)
+	}
+	close(stopSender)
+	live.wait()
+}
+
 func TestClassifyIngest(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -645,10 +711,13 @@ func TestEmitterEndToEnd(t *testing.T) {
 			t.Fatalf("command %d = %q, want %q", 2+i, cmds[2+i], f)
 		}
 	}
-	for _, want := range []string{"filter Event-Name CHANNEL_HANGUP_COMPLETE", "filter Event-Subclass sofia::transferor", "filter Event-Subclass " + watermarkSubclass, "filter Application bridge", "filter Application lua"} {
+	for _, want := range []string{"filter Event-Name CHANNEL_HANGUP_COMPLETE", "filter Event-Subclass " + watermarkSubclass, "filter Application bridge", "filter Application lua"} {
 		if !strings.Contains(strings.Join(filters, "|"), want) {
 			t.Fatalf("filters lack %q: %v", want, filters)
 		}
+	}
+	if strings.Contains(strings.Join(filters, "|"), "sofia::transfer") {
+		t.Fatalf("sofia's transfer events never fire without fire-transfer-events: %v", filters)
 	}
 	if strings.Contains(strings.Join(filters, "|"), "CHANNEL_EXECUTE") {
 		t.Fatalf("CHANNEL_EXECUTE filtered by name lets every application through: %v", filters)
