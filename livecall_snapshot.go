@@ -175,9 +175,9 @@ func (s *snapshotter) read(stream string) ([]snapshotLeg, error) {
 	return snapshotLegs(dumps), nil
 }
 
-// snapshotLegs builds the snapshot from channel dumps. A call none of
-// whose legs has reached a routing step is left out, as the gate never
-// sends one (§2).
+// snapshotLegs builds the snapshot from channel dumps. A single-leg call
+// that is neither routed nor answered is left out: the gate would still be
+// holding it (§2), and it is sent at its end if it reached an account.
 func snapshotLegs(dumps []map[string]any) []snapshotLeg {
 	type entry struct {
 		leg   snapshotLeg
@@ -220,7 +220,9 @@ func snapshotLegs(dumps []map[string]any) []snapshotLeg {
 		f := e.leg.Facts
 		_, routingApp := keptApp(string(f.App), string(f.AppData))
 		originated := e.leg.Leg == e.leg.Call && e.dir == "outbound"
-		if routingApp || f.BridgedTo != "" || originated {
+		// An answered call can be between applications (a queue's caller
+		// hearing its place in line runs playback).
+		if routingApp || f.BridgedTo != "" || f.Answered || originated {
 			routed[e.leg.Call] = true
 		}
 	}

@@ -201,8 +201,12 @@ func TestSnapshotLegs(t *testing.T) {
 		// An unrouted inbound call (a scanner's INVITE in a non-routing app): left out.
 		dump("Unique-ID", lcOther, "Call-Direction", "inbound", "Answer-State", "ringing", "Channel-Call-State", "RINGING",
 			"variable_current_application", "playback"),
+		// A queue's caller hearing its place in line: answered, between the queue's applications. Listed, or the
+		// database takes a restart's snapshot as its end (f1, 2026-11-30).
+		dump("Unique-ID", lcBleg2, "Call-Direction", "inbound", "Answer-State", "answered", "Channel-Call-State", "ACTIVE",
+			"variable_emak_call_id", lcBleg2, "variable_current_application", "playback", "variable_current_application_data", "phrase:queue_position"),
 	})
-	if len(legs) != 2 {
+	if len(legs) != 3 || legs[2].Leg != lcBleg2 || !legs[2].Facts.Answered {
 		t.Fatalf("legs = %+v", legs)
 	}
 	if legs[1].Call != lcRoot || !legs[1].Facts.Held || legs[0].Facts.BridgedTo != lcBleg || legs[0].Facts.App != "bridge" {
