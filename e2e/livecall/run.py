@@ -39,13 +39,14 @@ def case(cid, title, internal=False):
 class Expect:
     """What one view should show. statuses/events None = not asserted; events [] = none at all.
     absent: the picked call is noise (design §12: a call another call's bridge joined): no view, no record.
-    record_extra: endpoints the record lists beyond the live participants (its CDRs name them)."""
+    record_extra: endpoints the record lists beyond the live participants (its CDRs name them).
+    unsent: the number dialed by a call that reached no account (PD-328): fs-api never sends it."""
 
     def __init__(self, account=A, role="receiving", statuses=None, events=None, answered_by="any", outcome=None,
-                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=()):
+                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=(), unsent=None):
         self.account, self.role, self.statuses, self.events = account, role, statuses, events
         self.answered_by, self.outcome, self.pick, self.caller, self.rung, self.note = answered_by, outcome, pick, caller, rung, note
-        self.absent, self.record_extra = absent, set(record_extra)
+        self.absent, self.record_extra, self.unsent = absent, set(record_extra), unsent
 
 
 # ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -614,6 +615,63 @@ def c36(lab):
                    note="FreeSWITCH restarted while 102 rang: its legs end for good with the new Core-UUID")]
 
 
+UNASSIGNED_DID = "15550100999"  # in the harness's 555-010x range, matched by no destination: the public not-found route
+
+
+@case("c37", "caller hangs up at once (inbound, before the first routing step)")
+def c37(lab):
+    ring(lab, "a101")
+    c = carrier(lab, "15550100901")
+    lab.op("hangup", call=c)  # pjsua sends the CANCEL with FreeSWITCH's first provisional answer
+    return [Expect(statuses=["ringing", "ended"], events=["call.ringing"], answered_by=None, outcome=None, rung=None,
+                   note="PD-328: every call that reaches an account is one of its calls, however short")]
+
+
+@case("c38", "internal call cancelled at once (no events)", internal=True)
+def c38(lab):
+    ring(lab, "a102")
+    c = lab.call("a101", "102")
+    time.sleep(0.4)  # past the phone's digest challenge: hung up before it, the INVITE never makes a channel
+    lab.op("hangup", call=c)
+    return [Expect(statuses=["ringing", "ended"], events=[], answered_by=None, outcome=None, caller="a101",
+                   note="PD-328: an internal call is in live state and raises no event; the phone's digest challenge leaves no pre-routing window, so it is usually released by its bridge (the hang-up path is TestGateSendsACancelledInternalCall)")]
+
+
+@case("c39", "call to a number no destination matches (never sent)")
+def c39(lab):
+    c = carrier(lab, UNASSIGNED_DID)
+    lab.agent.wait(lambda m: m.get("ev") == "state" and m["call"] == c and m["state"] == "DISCONNECTED", 20, lab.case_mark)
+    return [Expect(unsent=UNASSIGNED_DID, note="PD-328: a call that reached no account is nobody's call")]
+
+
+def check_unsent(lab, cid, exp, started, findings):
+    """The call reached no account: FreeSWITCH wrote its CDR, and the live tables never heard of it."""
+    res = {"checks": {}}
+
+    def chk(name, ok, detail=""):
+        res["checks"][name] = {"ok": bool(ok), "detail": detail}
+        if not ok:
+            findings.append(f"{cid}: {name}: {detail}")
+
+    root = ""
+    end_t = time.time() + 30
+    while time.time() < end_t and not root:
+        root = sql(f"SELECT xml_cdr_uuid FROM v_xml_cdr WHERE destination_number = '{exp.unsent}' "
+                   f"AND start_stamp >= to_timestamp({started - 5}) ORDER BY start_stamp DESC LIMIT 1")
+        if not root:
+            time.sleep(2)
+    res["root"] = root
+    chk("FreeSWITCH took the call (its CDR)", bool(root), "no CDR for the call")
+    if not root:
+        return res
+    left = sql(f"SELECT (SELECT count(*) FROM calls_private.live_call_legs WHERE leg_id = '{root}' OR root = '{root}') + "
+               f"(SELECT count(*) FROM calls_private.live_call_roots WHERE root = '{root}') + "
+               f"(SELECT count(*) FROM calls_private.live_call_shadow WHERE root = '{root}')")
+    chk("never sent", left == "0", f"{left} live rows for the call")
+    chk("no events", H.db_events([root]) == [], "events for the call")
+    return res
+
+
 def views_of(state, account=None, role=None):
     return [v for v in state["views"] if (account is None or v["account_id"] == account) and (role is None or v["role"] == role)]
 
@@ -699,7 +757,13 @@ def check_view(lab, cid, exp, root, started, findings):
     tl = view_timeline(root, call_id)
     res["timeline"] = tl
     if exp.statuses is not None:
-        chk("timeline", tl == exp.statuses, f"saw {tl}, want {exp.statuses}")
+        # The observer sees commits: a call whose whole life came in one batch (PD-328's short calls) commits once,
+        # so its statuses are read from the timeline the database kept (live_call_shadow).
+        kept = sql(f"SELECT coalesce((SELECT json_agg(t ->> 'status') FROM calls_private.live_call_shadow s, "
+                   f"jsonb_array_elements(s.timeline) t WHERE s.call_id = '{call_id}'), '[]')")
+        kept = json.loads(kept) if kept else []
+        res["kept_timeline"] = kept
+        chk("timeline", exp.statuses in (tl, kept), f"saw {tl}, kept {kept}, want {exp.statuses}")
     else:
         chk("timeline ends ended", tl[-1:] == ["ended"], f"saw {tl}")
     res["direction"] = last["direction"]
@@ -730,9 +794,13 @@ def check_view(lab, cid, exp, root, started, findings):
                     bad.append(p)
     res["pushes"] = len(pushes)
     res["unaddressed_pushes"] = sum(1 for p in pushes if not p["user_ids"])
-    chk("each push addressed to the view's participants", pushes and not bad, f"{len(pushes)} pushes, {len(bad)} not to the participants")
+    # A call that ended before it rang anyone (PD-328's short calls) has nobody to push to.
+    chk("each push addressed to the view's participants", (pushes or not got) and not bad,
+        f"{len(pushes)} pushes, {len(bad)} not to the participants")
     ended = [e for s in root["snaps"] for e in s["ended"] if e["call_id"] == call_id]
-    if ended:
+    if not got:
+        chk("no push to anyone", not any(e["user_ids"] for e in ended), f"ended pushes {ended}")
+    elif ended:
         chk("ended push to everyone", ended[-1]["status"] == "ended" and set(ended[-1]["user_ids"]) == got,
             f"ended push to {sorted(lab.user_name.get(u, u) for u in ended[-1]['user_ids'])}")
     else:
@@ -806,6 +874,11 @@ def run_case(lab, cid, title, fn, internal):
     roots = roots_seen(lab, om)
     result["roots"] = [{"root": r["root"], "direction": r["first"]["direction"], "from": r["first"]["from"], "to": r["first"]["to"]} for r in roots]
     for exp in expects:
+        if exp.unsent:
+            v = check_unsent(lab, cid, exp, started, findings)
+            v["note"] = exp.note
+            result["views"].append(v)
+            continue
         root = exp.pick(roots) if exp.pick else (roots[0] if roots else None)
         if root is None:
             if not exp.absent:  # a noise call may never have had a view

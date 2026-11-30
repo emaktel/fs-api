@@ -2,8 +2,8 @@ package main
 
 // The live call state emitter: fusion-svelte docs/live-call-state.md §2.
 // The read loop turns each ESL event into at most one leg change (filter),
-// holds a root's changes until its first routing step (gate) and appends them
-// in read order to a bounded queue; the sender ships the queue in batches to
+// holds a root's changes until its first routing step or its end (gate) and
+// appends them in read order to a bounded queue; the sender ships the queue in batches to
 // the database's live_call_ingest. The box derives no call status.
 
 import (
@@ -139,6 +139,8 @@ type legChange struct {
 
 	stream string
 	host   string
+	// first: the box had seen nothing of the leg before this change.
+	first bool
 }
 
 type snapshotLeg struct {
@@ -347,7 +349,8 @@ type legState struct {
 // callGate holds an unrouted root's changes (and its other legs') until
 // its first routing step or its answer, whichever comes first. An answered
 // call is being handled (a fax received, a feature code's prompts) and the
-// record will list it; by then the DID route has set its account.
+// record will list it; by then the DID route has set its account. A root
+// that ends first is sent too when it reached an account (PD-328).
 type callGate struct {
 	released bool
 	held     []*legChange
@@ -546,7 +549,7 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 	if seq > st.lastSeq {
 		st.lastSeq = seq
 	}
-	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: infoFrom(get)}
+	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: infoFrom(get), first: !known}
 	ch.Info.FirstContext = st.firstContext
 	st.info = ch.Info
 	next.Transfer = ""
@@ -641,6 +644,11 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 	}
 	rootEnded := isRoot && ch.Event == evHangupDone
 	switch {
+	case g == nil && rootEnded && ch.first && direction == "inbound" && ch.Info.DomainName == "":
+		// A call refused before it began (a scanner's INVITE failing its
+		// digest challenge) raises its hang-up and no CREATE: it reached no
+		// account (PD-328).
+		e.stats.count("gate_no_account")
 	case g == nil:
 		e.q.append(ch)
 	case g.released:
@@ -649,20 +657,24 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 			delete(e.gates, ch.Call)
 		}
 	case routing || ch.Facts.Answered:
-		g.released = true
-		e.settleHeld(g.held)
-		for _, held := range g.held {
-			e.q.append(held)
-		}
-		g.held = nil
-		e.q.append(ch)
+		e.release(g, ch)
 		e.stats.count("gate_released")
 		if rootEnded {
 			delete(e.gates, ch.Call)
 		}
 	case rootEnded:
+		// Every call that reached an account is one of its calls, however
+		// short (PD-328): FusionPBX names the account in domain_name, set by
+		// the DID's route (inline, while the call routes) or, for a phone's
+		// call, by its directory entry. One that reached none (a number no
+		// destination matches) is nobody's call.
 		delete(e.gates, ch.Call)
-		e.stats.count("gate_never_routed")
+		if ch.Info.DomainName == "" {
+			e.stats.count("gate_no_account")
+			return
+		}
+		e.release(g, ch)
+		e.stats.count("gate_ended_unrouted")
 	case len(g.held) < gateHoldCap:
 		g.held = append(g.held, ch)
 	default:
@@ -670,9 +682,13 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 	}
 }
 
-// settleHeld gives each held change its leg's identity as of the routing
-// step: what the gate waited for (the call's accounts) is in it only now.
-func (e *liveCallEmitter) settleHeld(held []*legChange) {
+// release sends what the gate held and the change that opened it, in
+// order, each with its leg's identity as of that change: what the gate
+// waited for (the call's accounts) is in it only now.
+func (e *liveCallEmitter) release(g *callGate, last *legChange) {
+	g.released = true
+	held := append(g.held, last)
+	g.held = nil
 	latest := make(map[string]legInfo, len(held))
 	for _, ch := range held {
 		latest[ch.Leg] = ch.Info
@@ -684,6 +700,7 @@ func (e *liveCallEmitter) settleHeld(held []*legChange) {
 	}
 	for _, ch := range held {
 		ch.Info = latest[ch.Leg]
+		e.q.append(ch)
 	}
 }
 

@@ -341,12 +341,14 @@ func TestGateReleasesOnAnswer(t *testing.T) {
 	if got[0].Info.DomainName != "acme.example.com" {
 		t.Fatalf("released with domain %q", got[0].Info.DomainName)
 	}
-	if e.stats.counters["gate_never_routed"] != 0 {
+	if e.stats.counters["gate_no_account"] != 0 || e.stats.counters["gate_ended_unrouted"] != 0 {
 		t.Fatalf("counters %v", e.stats.counters)
 	}
 }
 
-func TestGateDropsRootThatNeverRouted(t *testing.T) {
+// A call that reached no account (a number no destination matches, so the
+// route never named a domain) is nobody's call and is never sent.
+func TestGateDropsRootThatReachedNoAccount(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
 	feed(t, e, evCreate, lcBleg, 2, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot)
@@ -355,13 +357,81 @@ func TestGateDropsRootThatNeverRouted(t *testing.T) {
 	if n := len(queued(e)); n != 0 {
 		t.Fatalf("an unrouted call sent %d changes", n)
 	}
-	if len(e.gates) != 0 || e.stats.counters["gate_never_routed"] != 1 {
+	if len(e.gates) != 0 || e.stats.counters["gate_no_account"] != 1 || e.stats.counters["gate_ended_unrouted"] != 0 {
 		t.Fatalf("gates=%d counters=%v", len(e.gates), e.stats.counters)
 	}
 	// A later call on a leg the box never saw created passes: its snapshot covers it.
 	feed(t, e, evAnswer, lcOther, 5, "variable_emak_call_id", lcOther)
 	if n := len(queued(e)); n != 1 {
 		t.Fatalf("an unknown call's change was held: %d", n)
+	}
+}
+
+// A caller who hangs up before the first routing step still made a call to
+// the account its DID routes to (PD-328): every change goes out in order at
+// the hang-up, each with the account the route set, as at a routing step.
+func TestGateSendsAnUnroutedCallThatReachedAnAccount(t *testing.T) {
+	e, _ := testEmitter(t)
+	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
+	feed(t, e, evExecute, lcRoot, 2, "Application", "transfer", "Application-Data", "101%20XML%20acme.example.com",
+		"Caller-Context", "public", "variable_domain_name", "acme.example.com", "variable_emak_call_id", lcRoot)
+	feed(t, e, evProgress, lcRoot, 3, "Caller-Context", "acme.example.com", "variable_domain_name", "acme.example.com")
+	if n := len(queued(e)); n != 0 {
+		t.Fatalf("%d changes left the gate before the hang-up", n)
+	}
+	feed(t, e, evHangupDone, lcRoot, 4, "Caller-Context", "acme.example.com", "variable_domain_name", "acme.example.com",
+		"Hangup-Cause", "ORIGINATOR_CANCEL")
+	got := queued(e)
+	if events(got) != "CHANNEL_CREATE:01 CHANNEL_EXECUTE:01 CHANNEL_PROGRESS:01 CHANNEL_HANGUP_COMPLETE:01" {
+		t.Fatalf("changes %s", events(got))
+	}
+	for _, c := range got {
+		if c.Info.DomainName != "acme.example.com" || c.Info.FirstContext != "public" {
+			t.Fatalf("%s: domain %q first %q", c.Event, c.Info.DomainName, c.Info.FirstContext)
+		}
+	}
+	if f := got[3].Facts; f.Ended != "hangup" || f.HangupCause != "ORIGINATOR_CANCEL" {
+		t.Fatalf("the hang-up's facts %+v", f)
+	}
+	if len(e.gates) != 0 || e.stats.counters["gate_ended_unrouted"] != 1 || e.stats.counters["gate_no_account"] != 0 {
+		t.Fatalf("gates=%d counters=%v", len(e.gates), e.stats.counters)
+	}
+	// The call is over: a late change of it isn't held again.
+	feed(t, e, evHangupDone, lcBleg, 5, "Call-Direction", "outbound", "variable_emak_call_id", lcRoot)
+	if n := len(queued(e)); n != 5 || len(e.gates) != 0 {
+		t.Fatalf("%d changes, %d gates", n, len(e.gates))
+	}
+}
+
+// A phone's call cancelled before it rang anyone (an internal call given up
+// in the first second) belongs to the phone's account, which its directory
+// entry names from the start.
+func TestGateSendsACancelledInternalCall(t *testing.T) {
+	e, _ := testEmitter(t)
+	phone := []string{"Caller-Context", "acme.example.com", "variable_domain_name", "acme.example.com",
+		"variable_presence_id", "100%40acme.example.com"}
+	feed(t, e, evCreate, lcRoot, 1, append([]string{"Call-Direction", "inbound"}, phone...)...)
+	feed(t, e, evHangupDone, lcRoot, 2, append([]string{"Hangup-Cause", "ORIGINATOR_CANCEL"}, phone...)...)
+	got := queued(e)
+	if events(got) != "CHANNEL_CREATE:01 CHANNEL_HANGUP_COMPLETE:01" || got[0].Info.FirstContext != "acme.example.com" {
+		t.Fatalf("changes %s", events(got))
+	}
+}
+
+// FreeSWITCH raises no CREATE for an INVITE refused at its digest
+// challenge (a scanner's), only the hang-up: it reached no account and is
+// never sent (on f1, about 110 a minute).
+func TestRefusedCallIsNeverSent(t *testing.T) {
+	e, _ := testEmitter(t)
+	feed(t, e, evHangupDone, lcRoot, 1, "Call-Direction", "inbound", "Hangup-Cause", "CALL_REJECTED",
+		"Channel-Name", "sofia%2Finternal%2F1004%40198.51.100.7%3A5060")
+	if n := len(queued(e)); n != 0 || e.stats.counters["gate_no_account"] != 1 {
+		t.Fatalf("%d changes, counters %v", n, e.stats.counters)
+	}
+	// A call the box first meets at its hang-up after a reconnect, routed to an account, still ends.
+	feed(t, e, evHangupDone, lcBleg, 2, "Call-Direction", "inbound", "variable_domain_name", "acme.example.com")
+	if n := len(queued(e)); n != 1 {
+		t.Fatalf("a routed call's hang-up was dropped: %d", n)
 	}
 }
 

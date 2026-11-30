@@ -235,7 +235,7 @@ func TestSnapshotOfAHangingUpChannel(t *testing.T) {
 		case cmd == "uuid_dump "+lcRoot+" json":
 			io.WriteString(conn, apiResponseFrame(`{"Unique-ID":"`+lcRoot+`","Call-Direction":"inbound","Answer-State":"hangup",`+
 				`"Channel-Call-State":"HANGUP","Channel-State":"CS_REPORTING","Caller-Channel-Answered-Time":"1795916511211137",`+
-				`"variable_hangup_cause":"NORMAL_CLEARING","variable_bridge_to":"`+lcBleg+`","variable_emak_call_id":"`+lcRoot+`"}`))
+				`"variable_hangup_cause":"NORMAL_CLEARING","variable_bridge_to":"`+lcBleg+`","variable_emak_call_id":"`+lcRoot+`","variable_domain_name":"acme.example.com"}`))
 		default:
 			t.Errorf("unexpected api %q", cmd)
 			return true
@@ -251,7 +251,8 @@ func TestSnapshotOfAHangingUpChannel(t *testing.T) {
 		}
 		io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK\n\n")
 		// The root's hangup is read just before the marker; the dump after the marker still lists it.
-		io.WriteString(conn, frame(evHangupDone, lcRoot, 499, "Call-Direction", "inbound", "Hangup-Cause", "NORMAL_CLEARING"))
+		io.WriteString(conn, frame(evHangupDone, lcRoot, 499, "Call-Direction", "inbound", "Hangup-Cause", "NORMAL_CLEARING",
+			"variable_domain_name", "acme.example.com", "variable_emak_call_id", lcRoot))
 		io.WriteString(conn, frame(watermarkSubclass, "", 500, watermarkHeader, nonce))
 	}
 	host, port := fs.hostPort()
@@ -274,6 +275,76 @@ func TestSnapshotOfAHangingUpChannel(t *testing.T) {
 	}
 	if f := snap.Legs[0].Facts; f.Ended != "hangup" || f.HangupCause != "NORMAL_CLEARING" || !f.Answered {
 		t.Fatalf("the snapshot lists the hung-up leg as %+v", f)
+	}
+	close(stopSender)
+	live.wait()
+}
+
+// Through the event socket: a caller who hangs up before the first routing
+// step reaches the ingest when the route named an account (PD-328), and a
+// call to a number no destination matches never does.
+func TestShortCallsReachTheIngest(t *testing.T) {
+	srv := newIngestServer(t)
+	frame := func(name, leg string, seq int64, extra ...string) string {
+		body := eventBody(name, leg, seq, extra...)
+		return fmt.Sprintf("Content-Length: %d\nContent-Type: text/event-plain\n\n%s", len(body), body)
+	}
+	fs := newFakeFreeSWITCH(t, "ClueCon-test", func(_ int, cmd string, conn net.Conn) bool {
+		switch {
+		case cmd == "status":
+			io.WriteString(conn, apiResponseFrame("UP\n"))
+		case cmd == "global_getvar core_uuid":
+			io.WriteString(conn, apiResponseFrame(lcStream))
+		case cmd == "show channels as json":
+			io.WriteString(conn, apiResponseFrame(`{"row_count":0}`))
+		default:
+			t.Errorf("unexpected api %q", cmd)
+			return true
+		}
+		return false
+	})
+	fs.handleSendEvent = func(_ int, headers []string, conn net.Conn) {
+		nonce := ""
+		for _, h := range headers {
+			if v, ok := strings.CutPrefix(h, watermarkHeader+": "); ok {
+				nonce = v
+			}
+		}
+		io.WriteString(conn, "Content-Type: command/reply\nReply-Text: +OK\n\n")
+		io.WriteString(conn, frame(watermarkSubclass, "", 500, watermarkHeader, nonce))
+		// A number no destination matches: no domain is ever set.
+		io.WriteString(conn, frame(evCreate, lcOther, 501, "Call-Direction", "inbound", "Caller-Context", "public"))
+		io.WriteString(conn, frame(evHangupDone, lcOther, 502, "Call-Direction", "inbound", "Caller-Context", "public",
+			"Hangup-Cause", "NO_ROUTE_DESTINATION"))
+		// A scanner's INVITE refused at the digest challenge: a hang-up and no CREATE.
+		io.WriteString(conn, frame(evHangupDone, lcBleg2, 503, "Call-Direction", "inbound", "Hangup-Cause", "CALL_REJECTED"))
+		// A caller who gives up as the DID's route runs.
+		io.WriteString(conn, frame(evCreate, lcRoot, 504, "Call-Direction", "inbound", "Caller-Context", "public"))
+		io.WriteString(conn, frame(evHangupDone, lcRoot, 505, "Call-Direction", "inbound", "Caller-Context", "public",
+			"variable_domain_name", "acme.example.com", "variable_emak_call_id", lcRoot, "Hangup-Cause", "ORIGINATOR_CANCEL"))
+	}
+	host, port := fs.hostPort()
+	live := newLiveCallEmitter(liveCallConfig{ingestBase: srv.URL, key: "k"}, host, port, "ClueCon-test")
+	live.sender.timing = fastTiming()
+	es := NewEventSubscriber(EventSubscriberConfig{ESLHost: host, ESLPort: port, ESLPassword: "ClueCon-test", Live: live})
+	es.eventProbe = probeTiming{interval: 50 * time.Millisecond, timeout: time.Second}
+	stopSender := make(chan struct{})
+	live.start(stopSender)
+	stop := startSubscriber(t, es)
+	defer stop()
+	var changes []legChange
+	waitFor(t, "the short call", func() bool {
+		changes = nil
+		for _, b := range srv.got() {
+			changes = append(changes, b.Changes...)
+		}
+		return len(changes) >= 2
+	})
+	if events(changes) != "CHANNEL_CREATE:01 CHANNEL_HANGUP_COMPLETE:01" {
+		t.Fatalf("sent %s", events(changes))
+	}
+	if c := changes[0]; c.Call != lcRoot || c.Info.DomainName != "acme.example.com" || c.Info.FirstContext != "public" {
+		t.Fatalf("the call's first change %+v", c)
 	}
 	close(stopSender)
 	live.wait()
