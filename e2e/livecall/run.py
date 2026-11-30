@@ -40,13 +40,15 @@ class Expect:
     """What one view should show. statuses/events None = not asserted; events [] = none at all.
     absent: the picked call is noise (design §12: a call another call's bridge joined): no view, no record.
     record_extra: endpoints the record lists beyond the live participants (its CDRs name them).
+    record_may: endpoints the record may also list: the extension dialed when its phone never rang (§12's kept differences).
     unsent: the number dialed by a call that reached no account (PD-328): fs-api never sends it."""
 
     def __init__(self, account=A, role="receiving", statuses=None, events=None, answered_by="any", outcome=None,
-                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=(), unsent=None):
+                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=(), unsent=None, record_may=()):
         self.account, self.role, self.statuses, self.events = account, role, statuses, events
         self.answered_by, self.outcome, self.pick, self.caller, self.rung, self.note = answered_by, outcome, pick, caller, rung, note
         self.absent, self.record_extra, self.unsent = absent, set(record_extra), unsent
+        self.record_may = set(record_may)
 
 
 # ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -623,7 +625,7 @@ def c37(lab):
     ring(lab, "a101")
     c = carrier(lab, "15550100901")
     lab.op("hangup", call=c)  # pjsua sends the CANCEL with FreeSWITCH's first provisional answer
-    return [Expect(statuses=["ringing", "ended"], events=["call.ringing"], answered_by=None, outcome=None, rung=None,
+    return [Expect(statuses=["ringing", "ended"], events=["call.ringing"], answered_by=None, outcome=None, rung=None, record_may={"a101"},
                    note="PD-328: every call that reaches an account is one of its calls, however short")]
 
 
@@ -831,7 +833,8 @@ def check_view(lab, cid, exp, root, started, findings):
         chk("outcome", rec["status"] == exp.outcome, f"record {rec['status']}, want {exp.outcome}")
     rec_users = set(rec["participant_users"])
     rec_want = got | {lab.users[n] for n in exp.record_extra}
-    chk("record participants = live", rec_users == rec_want,
+    rec_may = {lab.users[n] for n in exp.record_may}
+    chk("record participants = live", rec_want <= rec_users <= rec_want | rec_may,
         f"record {sorted(lab.user_name.get(u, u) for u in rec_users)}, want {sorted(lab.user_name.get(u, u) for u in rec_want)}")
     if exp.role == "placing":
         # A caller-side record has no legs, by design (§12, PD-84): its legs are compared with nothing.

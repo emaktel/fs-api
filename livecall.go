@@ -301,7 +301,7 @@ func keptApp(app, data string) (kept, routing bool) {
 // is a routing step. Lua is decided by its script (keptApp).
 var keptApplications = map[string]bool{
 	"bridge": true, "ivr": true, "callcenter": true, "conference": true, "voicemail": true, "socket": true,
-	"transfer": false,
+	"rxfax": true, "transfer": false,
 }
 
 // liveCallFilters are the ESL filter lines that keep, inside FreeSWITCH,

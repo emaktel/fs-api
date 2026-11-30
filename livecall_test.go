@@ -554,6 +554,7 @@ func TestKeptApp(t *testing.T) {
 		{"conference", "3000@acme", true, true},
 		{"voicemail", "default acme 101", true, true},
 		{"socket", "127.0.0.1:8084 async full", true, true},
+		{"rxfax", "/var/lib/freeswitch/storage/fax/acme/inbox/x.tif", true, true},
 		{"transfer", "101 XML acme", true, false},
 		{"lua", "app.lua voicemail default", true, true},
 		{"lua", "app.lua ring_groups", true, true},
