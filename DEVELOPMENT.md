@@ -6,12 +6,12 @@ FreeSWITCH Call Control API (fs-api) - A Go-based REST API for controlling FreeS
 ## Quick Start Development
 
 1. **Edit code** in `.go` files
-2. **Deploy and test** by running: `./dev-deploy.sh`
+2. **Deploy and test** by running: `sudo ./dev-deploy.sh`
 3. **Commit when ready** using git
 
 ## How It Works
 
-- **Language**: Go 1.25.0
+- **Language**: Go, the version `go.mod` names
 - **Source files**: `*.go` (main.go, handlers.go, auth.go, middleware.go, types.go, esl.go, utils.go)
 - **Build output**: `builds/` folder (git-ignored)
 - **Service**: Managed by systemd as `fs-api`
@@ -20,21 +20,20 @@ FreeSWITCH Call Control API (fs-api) - A Go-based REST API for controlling FreeS
 
 ## dev-deploy.sh Script
 
-Automates the development workflow:
-1. Stops the service
-2. Builds from source code
-3. Copies binary to `/usr/local/bin/fs-api`
-4. Restarts the service
-5. Checks health endpoint
+Deploys this checkout on the box (f1-dev, f1 and f2 alike):
+1. Vets, tests and builds while the running fs-api keeps serving; the binary is static (`CGO_ENABLED=0`), since f1 and f2 run Debian 11 and f1-dev Debian 12
+2. Keeps the running binary as `/usr/local/bin/fs-api.before-deploy` and installs the new one (`install` replaces a running binary, which `cp` can't)
+3. Restarts the service and waits up to 15 s for it to be active and `/health` to answer healthy with the service's own token
+4. Rolls back to the kept binary by itself when it isn't, and exits 1
 
-Run: `./dev-deploy.sh`
+Run: `sudo ./dev-deploy.sh`
 
 ## Testing
 
 After deployment, test with:
 ```bash
-# Health check
-curl http://localhost:37274/health
+# Health check (with a token from FSAPI_AUTH_TOKENS where tokens are set)
+curl -H "Authorization: Bearer $TOKEN" http://localhost:37274/health
 
 # Example: Get FreeSWITCH status
 curl http://localhost:37274/v1/status

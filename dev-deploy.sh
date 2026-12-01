@@ -1,50 +1,76 @@
 #!/bin/bash
-# Quick dev build and deploy script for fs-api
-# Usage: ./dev-deploy.sh
+# Builds fs-api from this checkout and deploys it on this box, rolling back by itself if the new binary isn't healthy.
+# Usage: sudo ./dev-deploy.sh   (in the box's checkout, after git pull --ff-only origin main as the checkout's owner)
+#
+# The build runs while the old fs-api still serves; the restart is the only gap (SIGTERM sends the last live-call batch
+# first). The binary is static (CGO_ENABLED=0): f1 and f2 run Debian 11 (glibc 2.31), f1-dev Debian 12, and a cgo build
+# made on one fails on the other. The previous binary is kept as /usr/local/bin/fs-api.before-deploy.
 
-set -e
+set -euo pipefail
 
-# Use explicit Go path to ensure correct version
 GO_BIN="/usr/local/go/bin/go"
+BIN="/usr/local/bin/fs-api"
+KEEP="/usr/local/bin/fs-api.before-deploy"
+HEALTH_URL="http://127.0.0.1:37274/health"
+HEALTH_WAIT_SEC=15
 
-echo "=== fs-api Development Deploy ==="
-echo ""
-
-# Verify Go version
-REQUIRED_GO_VERSION="1.25.0"
-if [ -f "$GO_BIN" ]; then
-    CURRENT_GO_VERSION=$($GO_BIN version | awk '{print $3}' | sed 's/go//')
-    if [ "$CURRENT_GO_VERSION" != "$REQUIRED_GO_VERSION" ]; then
-        echo "⚠ Warning: Go version mismatch. Expected $REQUIRED_GO_VERSION, got $CURRENT_GO_VERSION"
-    fi
-else
-    echo "✗ Go not found at $GO_BIN. Please run setup-go.sh first."
+if [ ! -x "$GO_BIN" ]; then
+    echo "✗ Go not found at $GO_BIN"
     exit 1
 fi
+WANT_GO=$(awk '$1 == "go" {print $2; exit}' go.mod)
+echo "=== fs-api deploy: $(git rev-parse --short HEAD 2>/dev/null || echo unknown), $($GO_BIN version | awk '{print $3}') (go.mod wants $WANT_GO) ==="
 
-echo "1. Stopping fs-api service..."
-sudo systemctl stop fs-api
-
-echo "2. Building fs-api from source (using Go $CURRENT_GO_VERSION)..."
+echo "1. Testing and building (fs-api keeps serving meanwhile)..."
+$GO_BIN vet ./...
+$GO_BIN test -count=1 ./... > /tmp/fs-api-deploy-test.log 2>&1 || { tail -30 /tmp/fs-api-deploy-test.log; echo "✗ tests failed: nothing deployed"; exit 1; }
 mkdir -p builds
-$GO_BIN build -o builds/fs-api
+CGO_ENABLED=0 $GO_BIN build -trimpath -o builds/fs-api
+# ldd exits non-zero on a static binary, which pipefail would take for the pipe's own failure.
+LDD_OUT=$(ldd builds/fs-api 2>&1 || true)
+if ! grep -q "not a dynamic executable" <<< "$LDD_OUT"; then
+    echo "✗ the binary isn't static: nothing deployed"
+    exit 1
+fi
+sha256sum builds/fs-api
 
-echo "3. Installing to /usr/local/bin..."
-sudo cp builds/fs-api /usr/local/bin/fs-api
+# Healthy: the unit is active and /health answers "healthy" with the service's own bearer token (it refuses a request
+# without one wherever tokens are set).
+healthy() {
+    local token
+    token=$(systemctl show fs-api -p Environment | grep -o 'FSAPI_AUTH_TOKENS=[^ ]*' | cut -d= -f2 | cut -d, -f1 || true)
+    systemctl is-active --quiet fs-api && curl -sf -H "Authorization: Bearer ${token}" "$HEALTH_URL" | grep -q '"healthy"'
+}
 
-echo "4. Starting fs-api service..."
-sudo systemctl start fs-api
+wait_healthy() {
+    for _ in $(seq "$HEALTH_WAIT_SEC"); do
+        sleep 1
+        if healthy; then
+            return 0
+        fi
+    done
+    return 1
+}
 
-echo "5. Waiting for service to start..."
-sleep 2
+echo "2. Installing (the previous binary kept as $KEEP)..."
+# install writes a new file and renames it into place, so it replaces a running binary; cp onto one fails (text file busy).
+install -m 755 "$BIN" "$KEEP"
+install -m 755 builds/fs-api "$BIN"
 
-echo ""
-echo "=== Health Check ==="
-if curl -s http://localhost:37274/health | grep -q "healthy"; then
-    echo "✓ Service is healthy"
-else
-    echo "⚠ Service may still be starting, check with: systemctl status fs-api"
+echo "3. Restarting..."
+systemctl restart fs-api
+if wait_healthy; then
+    echo "✓ healthy: $(sha256sum "$BIN" | cut -c1-16) deployed"
+    journalctl -u fs-api --since "-30 sec" --no-pager | grep -E "\[LiveCall\] (Emitter|snapshot)" | tail -2 || true
+    exit 0
 fi
 
-echo ""
-echo "✓ Deploy complete! Ready to test."
+echo "✗ not healthy within ${HEALTH_WAIT_SEC} s: rolling back"
+install -m 755 "$KEEP" "$BIN"
+systemctl restart fs-api
+if wait_healthy; then
+    echo "✓ rolled back to $(sha256sum "$BIN" | cut -c1-16)"
+else
+    echo "✗ the previous binary isn't healthy either: check systemctl status fs-api"
+fi
+exit 1
