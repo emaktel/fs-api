@@ -313,14 +313,14 @@ def hold_case(lab, holder):
 def c17(lab):
     hold_case(lab, "callee")
     return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
-                   events=["call.ringing", "call.answered", "call.held", "call.resumed"], answered_by="101", outcome="answered")]
+                   events=["call.ringing", "call.answered", "call.held", "call.unheld"], answered_by="101", outcome="answered")]
 
 
 @case("c18", "hold and resume by the outside caller")
 def c18(lab):
     hold_case(lab, "caller")
     return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
-                   events=["call.ringing", "call.answered", "call.held", "call.resumed"], answered_by="101", outcome="answered")]
+                   events=["call.ringing", "call.answered", "call.held", "call.unheld"], answered_by="101", outcome="answered")]
 
 
 @case("c19", "hold and resume from each side of an internal call", internal=True)
@@ -412,7 +412,7 @@ def c40(lab):
 def c22(lab):
     attended(lab, False)
     return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
-                   events=["call.ringing", "call.answered", "call.held", "call.resumed"], answered_by="101", outcome="answered",
+                   events=["call.ringing", "call.answered", "call.held", "call.unheld"], answered_by="101", outcome="answered",
                    pick=lambda roots: first_inbound(roots), rung={"a101"}),
             Expect(statuses=["ringing", "answered", "ended"], events=[], answered_by="102", outcome="answered", caller="a101",
                    pick=lambda roots: first_internal(roots), rung={"a102"})]
