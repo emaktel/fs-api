@@ -17,7 +17,7 @@ func init() {
 		"variable_dialed_user", "variable_dialed_domain", "variable_transfer_source", "variable_cc_queue",
 		"variable_cc_side", "variable_other_loopback_leg_uuid", bridgeVariable, "variable_current_application",
 		"variable_current_application_data", "variable_transfer_disposition", "variable_hangup_cause",
-		"variable_originator", watermarkHeader,
+		"variable_originator", "variable_caller_destination", "variable_ring_group_uuid", watermarkHeader,
 	} {
 		scannedFields[name] = struct{}{}
 	}

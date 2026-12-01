@@ -19,6 +19,7 @@ SELECT json_build_object(
   'views', (SELECT coalesce(json_agg(json_build_object('call_id', c.call_id, 'account_id', c.account_id, 'role', c.role,
               'status', c.status, 'direction', c.direction, 'participants', c.participants, 'answered_by', c.answered_by,
               'version', c.version, 'now', c.call -> 'now', 'from', c.call -> 'from', 'to', c.call -> 'to',
+              'phone_number_id', c.call -> 'phone_number_id',
               'answered_at', c.answered_at, 'ended_at', c.ended_at, 'facts', c.facts) ORDER BY c.role), '[]')
               FROM calls_private.live_calls c WHERE c.root = %(root)s::uuid),
   'ended', (SELECT coalesce(json_agg(json_build_object('call_id', e.call_id, 'version', e.version, 'user_ids', e.user_ids,

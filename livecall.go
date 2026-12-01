@@ -104,6 +104,10 @@ type legInfo struct {
 	CallerIDNumber    optString `json:"caller_id_number"`
 	CallerIDName      optString `json:"caller_id_name"`
 	DestinationNumber optString `json:"destination_number"`
+	// CallerDestination is the number the caller dialed, as FusionPBX keeps
+	// it once routing has rewritten destination_number: the record's "to"
+	// and phone_number_id read it, so the live view does too.
+	CallerDestination optString `json:"caller_destination"`
 	CalleeIDNumber    optString `json:"callee_id_number"`
 	CalleeIDName      optString `json:"callee_id_name"`
 	DomainName        optString `json:"domain_name"`
@@ -114,7 +118,11 @@ type legInfo struct {
 	TransferSource    optString `json:"transfer_source"`
 	CCQueue           optString `json:"cc_queue"`
 	CCSide            optString `json:"cc_side"`
-	LoopbackPeer      optString `json:"loopback_peer"`
+	// RingGroupID is the FusionPBX ring group a leg rang for (the
+	// ring_groups app sets it on the legs it dials): the live call's
+	// ring_group_ids and its destination.
+	RingGroupID  optString `json:"ring_group_uuid"`
+	LoopbackPeer optString `json:"loopback_peer"`
 	// Originator is the channel FreeSWITCH holds as this leg's originator
 	// (a bridge's b-leg: originated from another channel, or joined to one
 	// by uuid_bridge, as mod_callcenter joins the agent who answers); null
@@ -209,6 +217,7 @@ func infoFrom(get fieldGetter) legInfo {
 		CallerIDNumber:    str("Caller-Caller-ID-Number"),
 		CallerIDName:      str("Caller-Caller-ID-Name"),
 		DestinationNumber: str("Caller-Destination-Number"),
+		CallerDestination: str("variable_caller_destination"),
 		CalleeIDNumber:    str("Caller-Callee-ID-Number"),
 		CalleeIDName:      str("Caller-Callee-ID-Name"),
 		DomainName:        str("variable_domain_name"),
@@ -219,6 +228,7 @@ func infoFrom(get fieldGetter) legInfo {
 		TransferSource:    str("variable_transfer_source"),
 		CCQueue:           str("variable_cc_queue"),
 		CCSide:            str("variable_cc_side"),
+		RingGroupID:       str("variable_ring_group_uuid"),
 		LoopbackPeer:      str("variable_other_loopback_leg_uuid"),
 		Originator:        optString(truncUTF8(originatorOf(get), maxInfoBytes)),
 		CreatedAt:         micros(get("Caller-Channel-Created-Time")),
@@ -545,11 +555,16 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 	if known && seq <= st.lastSeq {
 		e.stats.count("leg_seq_not_increasing")
 	}
-	changed := !known || next != st.facts || st.call != prevCall || name == evHangupDone
+	info := infoFrom(get)
+	// The number dialed and the ring group are what the live view reports
+	// (to, phone_number_id, ring_group_ids): a change to either alone is
+	// sent, as a fact's is.
+	changed := !known || next != st.facts || st.call != prevCall || name == evHangupDone ||
+		info.CallerDestination != st.info.CallerDestination || info.RingGroupID != st.info.RingGroupID
 	if seq > st.lastSeq {
 		st.lastSeq = seq
 	}
-	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: infoFrom(get), first: !known}
+	ch := &legChange{Seq: seq, At: at, Event: name, Leg: leg, Call: st.call, Facts: next, Info: info, first: !known}
 	ch.Info.FirstContext = st.firstContext
 	st.info = ch.Info
 	next.Transfer = ""

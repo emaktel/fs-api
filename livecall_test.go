@@ -209,6 +209,58 @@ func TestFilterSeedsUnknownLegFromItsEvent(t *testing.T) {
 	}
 }
 
+// The number dialed and the ring group a leg rang for go out with the leg
+// (build plan §16): a change to either alone is sent, as a fact's is.
+func TestCallerDestinationAndRingGroup(t *testing.T) {
+	e, _ := testEmitter(t)
+	const group = "6f1c2a3b-4d5e-4f60-8a1b-2c3d4e5f6071"
+	feed(t, e, evCreate, lcRoot, 10, "Call-Direction", "inbound", "Caller-Context", "public", "Caller-Destination-Number", "15145550199",
+		"variable_domain_name", "acme.example.com", "variable_caller_destination", "15145550199", "variable_emak_call_id", lcRoot)
+	feed(t, e, evExecute, lcRoot, 11, "Caller-Destination-Number", "200", "variable_domain_name", "acme.example.com",
+		"variable_caller_destination", "15145550199", "variable_emak_call_id", lcRoot,
+		"Application", "lua", "Application-Data", "app.lua%20ring_groups")
+	// The same step again, now carrying the ring group the app set: only the info changed.
+	feed(t, e, evExecute, lcRoot, 12, "Caller-Destination-Number", "200", "variable_domain_name", "acme.example.com",
+		"variable_caller_destination", "15145550199", "variable_emak_call_id", lcRoot, "variable_ring_group_uuid", group,
+		"Application", "lua", "Application-Data", "app.lua%20ring_groups")
+	// Nothing changed at all: nothing sent.
+	feed(t, e, evExecute, lcRoot, 13, "Caller-Destination-Number", "200", "variable_domain_name", "acme.example.com",
+		"variable_caller_destination", "15145550199", "variable_emak_call_id", lcRoot, "variable_ring_group_uuid", group,
+		"Application", "lua", "Application-Data", "app.lua%20ring_groups")
+	// A member the group dials carries it on its own leg.
+	feed(t, e, evCreate, lcBleg, 14, "Call-Direction", "outbound", "variable_dialed_user", "101", "variable_dialed_domain", "acme.example.com",
+		"variable_emak_call_id", lcRoot, "variable_ring_group_uuid", group, "variable_caller_destination", "15145550199")
+	got := queued(e)
+	var seqs []int64
+	for _, c := range got {
+		seqs = append(seqs, c.Seq)
+	}
+	if fmt.Sprint(seqs) != "[10 11 12 14]" {
+		t.Fatalf("sent seqs %v, want [10 11 12 14] (12 for its ring group alone, 13 changing nothing)", seqs)
+	}
+	// The account gate holds the root until its routing step and sends what it held with the leg's latest info: the
+	// number dialed survives the routing that rewrote destination_number.
+	if got[0].Info.CallerDestination != "15145550199" || got[0].Info.DestinationNumber != "200" || got[0].Info.RingGroupID != "" {
+		t.Fatalf("create info = %+v", got[0].Info)
+	}
+	if got[1].Info.DestinationNumber != "200" || got[1].Info.CallerDestination != "15145550199" || got[1].Info.RingGroupID != "" {
+		t.Fatalf("routed info = %+v", got[1].Info)
+	}
+	if got[2].Info.RingGroupID != group || got[3].Info.RingGroupID != group || got[3].Leg != lcBleg {
+		t.Fatalf("ring group: root %q, member %q on %s", got[2].Info.RingGroupID, got[3].Info.RingGroupID, got[3].Leg)
+	}
+	b, _ := json.Marshal(got[3].Info)
+	for _, want := range []string{`"caller_destination":"15145550199"`, `"ring_group_uuid":"` + group + `"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("info %s lacks %s", b, want)
+		}
+	}
+	created, _ := json.Marshal(got[0].Info)
+	if !strings.Contains(string(created), `"ring_group_uuid":null`) {
+		t.Fatalf("an absent ring group must be null: %s", created)
+	}
+}
+
 func TestChangeJSONShape(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evCreate, lcRoot, 10, "Call-Direction", "outbound", "Caller-Context", "acme.example.com",

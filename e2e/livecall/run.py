@@ -41,14 +41,19 @@ class Expect:
     absent: the picked call is noise (design §12: a call another call's bridge joined): no view, no record.
     record_extra: endpoints the record lists beyond the live participants (its CDRs name them).
     record_may: endpoints the record may also list: the extension dialed when its phone never rang (§12's kept differences).
-    unsent: the number dialed by a call that reached no account (PD-328): fs-api never sends it."""
+    unsent: the number dialed by a call that reached no account (PD-328): fs-api never sends it.
+    ring_group: a ring group's extension the call rang (build plan §16): live, now.destination names it while its members
+      ring, and the view's facts carry it in ring_group_ids.
+    live_to: an inbound call's live to and phone_number_id are the record's (the number dialed, caller_destination)."""
 
     def __init__(self, account=A, role="receiving", statuses=None, events=None, answered_by="any", outcome=None,
-                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=(), unsent=None, record_may=()):
+                 pick=None, caller=None, rung=None, note="", absent=False, record_extra=(), unsent=None, record_may=(),
+                 ring_group=None, live_to=False):
         self.account, self.role, self.statuses, self.events = account, role, statuses, events
         self.answered_by, self.outcome, self.pick, self.caller, self.rung, self.note = answered_by, outcome, pick, caller, rung, note
         self.absent, self.record_extra, self.unsent = absent, set(record_extra), unsent
         self.record_may = set(record_may)
+        self.ring_group, self.live_to = ring_group, live_to
 
 
 # ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -74,7 +79,7 @@ def c01(lab):
     time.sleep(3)
     lab.op("hangup", call=c)
     return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="101",
-                   outcome="answered")]
+                   outcome="answered", live_to=True)]
 
 
 @case("c02", "extension direct, answered (internal: no events)", internal=True)
@@ -129,7 +134,7 @@ def c06(lab):
     time.sleep(3)
     lab.op("hangup", call=c)
     return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="103",
-                   outcome="answered")]
+                   outcome="answered", ring_group="200", live_to=True)]
 
 
 @case("c07", "ring group sequential, second member answers")
@@ -882,6 +887,24 @@ def check_view(lab, cid, exp, root, started, findings):
     res["record"] = {"status": rec["status"], "lag_sec": round(lag, 1) if lag is not None else None, "legs": rec["leg_count"],
                      "participants": rec["participants"]}
     chk("record same id, same account", rec["call_uuid"] == call_id and rec["domain_uuid"] == exp.account, f"{rec['domain_uuid']}")
+    if exp.ring_group:
+        rg = T.uid(f"rg:{exp.ring_group}")
+        dests = [v["now"]["destination"] for v in views if isinstance(v.get("now"), dict) and isinstance(v["now"].get("destination"), dict)]
+        chk("live: now.destination is the ring group while it rings",
+            any(d.get("type") == "ring_group" and d.get("id") == rg for d in dests), f"destinations seen {dests}, want ring_group {rg}")
+        chk("live: ring_group_ids names it", rg in (last.get("facts") or {}).get("ring_group_ids", []),
+            f"facts {(last.get('facts') or {}).get('ring_group_ids')}")
+    if exp.live_to:
+        shaped = json.loads(sql(f"SELECT s.call::text FROM calls_private.call_record_shape('{exp.account}', ARRAY['{call_id}'::uuid], NULL, true) s") or "null")
+        # Every snapshot, routed or not: before routing destination_number is still the number dialed, after it only
+        # caller_destination is.
+        live_tos = [(v.get("to") or {}).get("phone_number") for v in views]
+        rec_to = ((shaped or {}).get("to") or {}).get("phone_number")
+        chk("live to is the record's (the number dialed), throughout", rec_to is not None and set(live_tos) == {rec_to},
+            f"live {live_tos}, record {rec_to}")
+        live_pn = [v.get("phone_number_id") for v in views]
+        chk("live phone_number_id is the record's, throughout", (shaped or {}).get("phone_number_id") is not None
+            and set(live_pn) == {(shaped or {}).get("phone_number_id")}, f"live {live_pn}, record {(shaped or {}).get('phone_number_id')}")
     chk("record within window", lag is not None and lag <= RECORD_WINDOW_SEC, f"{lag and round(lag, 1)} s after the hang-up")
     if exp.outcome:
         chk("outcome", rec["status"] == exp.outcome, f"record {rec['status']}, want {exp.outcome}")
