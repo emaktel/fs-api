@@ -353,16 +353,17 @@ def c20(lab):
                    outcome="answered")]
 
 
-def attended(lab, complete):
+def attended(lab, complete, target="102"):
     ans(lab, "a101")
     ans(lab, "a102")
+    ans(lab, "carrier", 2)
     c = carrier(lab, "15550100901")
     lab.state(c, "CONFIRMED", 20)
     i = lab.incoming("a101")
     time.sleep(2)
     lab.op("hold", call=i)
     time.sleep(2)
-    k = lab.call("a101", "102")
+    k = lab.call("a101", target)
     lab.state(k, "CONFIRMED", 15)
     time.sleep(2)
     if complete:
@@ -383,11 +384,23 @@ def attended(lab, complete):
 def c21(lab):
     attended(lab, True)
     return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
-                   events=["call.ringing", "call.answered", "call.held", "call.resumed", "call.transferred"], answered_by="101",
+                   events=["call.ringing", "call.answered", "call.held", "call.unheld", "call.transferred"], answered_by="101",
                    outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a101", "a102"},
                    note="the outside call continues with 102 after the transfer: it keeps caller, transferring phone and target"),
             Expect(pick=lambda roots: first_internal(roots), absent=True,
                    note="the consultation call is joined into the original call: noise, no view, no record")]
+
+
+@case("c40", "attended transfer: consult an outside number (emulated carrier), then complete")
+def c40(lab):
+    attended(lab, True, T.OUT_PREFIX + "0888")
+    return [Expect(statuses=["ringing", "answered", "held", "answered", "ended"],
+                   events=["call.ringing", "call.answered", "call.held", "call.unheld", "call.transferred"], answered_by="101",
+                   outcome="answered", pick=lambda roots: first_inbound(roots), rung={"a101"},
+                   note="PD-329: the outside caller's call goes on, handed to the outside party; it keeps its own legs"),
+            Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="any",
+                   outcome="answered", caller="a101", rung=set(), pick=lambda roots: first_outbound(roots),
+                   note="PD-329: the consultation had an outside party: it keeps its own view, record and call.ended, never noise")]
 
 
 @case("c22", "attended transfer: consult 102, then cancel and resume")
@@ -483,6 +496,42 @@ def c27(lab):
     lab.op("hangup", call=j)
     return [Expect(statuses=["ringing", "answered", "ended"], events=["call.ringing", "call.answered"], answered_by="any",
                    outcome="answered", caller="a101", rung={"a101"})]
+
+
+def fs_api_bridge(uuid_a, uuid_b):
+    """POST /v1/calls/bridge on f1-dev's fs-api: uuid_bridge of two of the harness's own channels."""
+    payload = json.dumps({"uuid_a": uuid_a, "uuid_b": uuid_b})
+    cmd = ("T=$(sudo systemctl show fs-api -p Environment | grep -o 'FSAPI_AUTH_TOKENS=[^ ]*' | cut -d= -f2 | cut -d, -f1); "
+           f"curl -s -X POST http://127.0.0.1:37274/v1/calls/bridge -H \"Authorization: Bearer $T\" "
+           f"-H 'Content-Type: application/json' -H 'X-Allowed-Contexts: {T.A['name']}' -d '{payload}'")
+    return ssh(T.FS_HOST, cmd)
+
+
+@case("c41", "server-side attended transfer through fs-api: originate a consultation 101 -> 102, then bridge the caller to 102")
+def c41(lab):
+    ans(lab, "a101", 1)
+    ans(lab, "a102", 1)
+    c = carrier(lab, "15550100901")
+    lab.state(c, "CONFIRMED", 20)
+    lab.incoming("a101")
+    time.sleep(2)
+    started = time.time()
+    lab.extra["c41_originate"] = fs_api_originate({"aleg": f"user/101@{T.A['name']}", "bleg": "102", "dialplan": "XML",
+                                                   "context": T.A["name"], "caller_id_name": "LCT", "caller_id_number": "101",
+                                                   "timeout_sec": 30})[:200]
+    lab.incoming("a102", 30)
+    time.sleep(3)
+    caller = sql(f"SELECT g.leg_id FROM calls_private.live_call_legs g WHERE g.leg_id = g.root AND g.info ->> 'first_context' = 'public' "
+                 f"AND g.info ->> 'domain_name' = '{T.A['name']}' ORDER BY g.created_at DESC LIMIT 1")
+    target = sql(f"SELECT g.leg_id FROM calls_private.live_call_legs g WHERE g.info ->> 'dialed_user' = '102' "
+                 f"AND g.info ->> 'domain_name' = '{T.A['name']}' AND g.created_at >= to_timestamp({started - 2}) "
+                 f"ORDER BY g.created_at DESC LIMIT 1")
+    lab.extra["c41_legs"] = {"caller": caller, "target": target}
+    lab.extra["c41_bridge"] = fs_api_bridge(caller, target)[:200] if caller and target else "no legs found"
+    time.sleep(4)
+    lab.op("hangup", call=c)
+    return [Expect(statuses=None, events=None, answered_by="any", outcome="answered", pick=lambda roots: first_inbound(roots), rung=None,
+                   note="the outside call goes on with 102 after the bridge")]
 
 
 @case("c28", "click to call with &bridge (ESL originate, as FusionPBX's click-to-call)")
@@ -684,6 +733,11 @@ def inbound_roots(roots):
 
 def first_inbound(roots):
     rs = inbound_roots(roots)
+    return rs[0] if rs else None
+
+
+def first_outbound(roots):
+    rs = [r for r in roots if r["first"]["direction"] == "outbound"]
     return rs[0] if rs else None
 
 
