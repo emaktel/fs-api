@@ -6,9 +6,9 @@ import (
 )
 
 const (
-	// liveQueueLimit is about 2 minutes of f1's peak (§2: 3,000 changes).
+	// liveQueueLimit is about 2 minutes of a busy call server's peak.
 	liveQueueLimit = 3000
-	// staleAfter: past a minute a change is history, not news (§2, §4).
+	// staleAfter: past a minute a change is history, not news.
 	staleAfter = 60 * time.Second
 )
 
@@ -125,7 +125,7 @@ func (q *liveQueue) dropSlot(slot *snapshotSlot) {
 	q.signal()
 }
 
-// expire discards changes older than staleAfter (§2: the database path
+// expire discards changes older than staleAfter (the database path
 // has been away so long that the oldest change is past a minute).
 func (q *liveQueue) expire() {
 	q.mu.Lock()

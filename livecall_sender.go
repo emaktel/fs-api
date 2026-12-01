@@ -15,7 +15,7 @@ import (
 
 const ingestRPCPath = "/rpc/live_call_ingest"
 
-// senderTiming is the sender's pace (§2); a field so tests can shrink it.
+// senderTiming is the sender's pace; a field so tests can shrink it.
 type senderTiming struct {
 	batchWait   time.Duration // a batch goes this long after its oldest change
 	backoffMin  time.Duration
@@ -38,7 +38,7 @@ var defaultSenderTiming = senderTiming{
 	idleRecheck: time.Second,
 }
 
-// sendOutcome classifies an ingest answer (§2, The sender).
+// sendOutcome classifies an ingest answer (README: Queue and sender).
 type sendOutcome int
 
 const (

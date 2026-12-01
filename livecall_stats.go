@@ -89,7 +89,7 @@ func fmtDur(d time.Duration) string {
 	}
 }
 
-// liveStats is the emitter's per-minute report (§9): what it read and
+// liveStats is the emitter's per-minute report (README: Logs): what it read and
 // kept by event name, the read loop's lag, the queue, the batches, and the
 // process's CPU and memory. Counts and timings only, never a number or name.
 type liveStats struct {
@@ -146,7 +146,7 @@ func (s *liveStats) add(name string, n int) {
 }
 
 // lag records, for one event, the time from FreeSWITCH's stamp to the read
-// loop finishing with it (§9), and the read loop's own part, from reading
+// loop finishing with it, and the read loop's own part, from reading
 // the frame. FreeSWITCH's stamp clock runs up to about 20 ms behind the
 // system's and its event socket delivers in ticks of about 20 ms, so the
 // first holds a floor that isn't fs-api's; the second is what fs-api spends.
@@ -218,7 +218,7 @@ func (s *liveStats) report(cpu string) string {
 }
 
 // procUsage measures the process's CPU (percent of one core over the
-// interval) and resident memory, for the box's budget (§9).
+// interval) and resident memory, for the emitter's budget (README: Budget).
 type procUsage struct {
 	lastCPU  time.Duration
 	lastWall time.Time

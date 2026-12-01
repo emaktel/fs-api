@@ -38,7 +38,7 @@ func eventBody(name, leg string, seq int64, extra ...string) []byte {
 	} else {
 		fmt.Fprintf(&b, "Event-Name: %s\n", name)
 	}
-	fmt.Fprintf(&b, "Core-UUID: %s\nFreeSWITCH-Hostname: f1-dev.example.com\nEvent-Sequence: %d\nEvent-Date-Timestamp: %d\n",
+	fmt.Fprintf(&b, "Core-UUID: %s\nFreeSWITCH-Hostname: fs1.example.com\nEvent-Sequence: %d\nEvent-Date-Timestamp: %d\n",
 		lcStream, seq, time.Now().UnixMicro())
 	if leg != "" {
 		fmt.Fprintf(&b, "Unique-ID: %s\n", leg)
@@ -178,7 +178,7 @@ func TestFilterKeepsOneChangePerFactChange(t *testing.T) {
 		t.Fatalf("an ended leg is forgotten: %d legs left", len(e.legs))
 	}
 	for i, c := range got {
-		if c.Call != lcRoot || c.stream != lcStream || c.host != "f1-dev.example.com" || c.At == 0 {
+		if c.Call != lcRoot || c.stream != lcStream || c.host != "fs1.example.com" || c.At == 0 {
 			t.Fatalf("change %d: call %q stream %q host %q at %d", i, c.Call, c.stream, c.host, c.At)
 		}
 	}
@@ -210,7 +210,7 @@ func TestFilterSeedsUnknownLegFromItsEvent(t *testing.T) {
 }
 
 // The number dialed and the ring group a leg rang for go out with the leg
-// (build plan §16): a change to either alone is sent, as a fact's is.
+// to the database: a change to either alone is sent, as a fact's is.
 func TestCallerDestinationAndRingGroup(t *testing.T) {
 	e, _ := testEmitter(t)
 	const group = "6f1c2a3b-4d5e-4f60-8a1b-2c3d4e5f6071"
@@ -304,7 +304,7 @@ func TestChangeJSONShape(t *testing.T) {
 }
 
 // An inbound root's changes, and its other legs', wait for its first
-// routing step and then go out in their order (§2, the account gate).
+// routing step and then go out in their order (the account gate).
 func TestGateHoldsRootUntilRoutingStep(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evCreate, lcRoot, 1, "Call-Direction", "inbound", "Caller-Context", "public")
@@ -347,8 +347,8 @@ func TestGateReleasesWithSettledIdentity(t *testing.T) {
 
 // After a reconnect the box first meets a call mid-call, here after its
 // bridge has ended: nothing in its state shows the routing step it took, and
-// its legs' ends must still reach the database (on f1, a call live at the
-// deploy stayed answered when they were held).
+// its legs' ends must still reach the database (a call live across a
+// restart once stayed answered when they were held).
 func TestReconnectNeverHoldsACall(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evUnbridge, lcRoot, 1, "Call-Direction", "inbound", "Answer-State", "answered", "variable_current_application", "hangup")
@@ -420,7 +420,7 @@ func TestGateDropsRootThatReachedNoAccount(t *testing.T) {
 }
 
 // A caller who hangs up before the first routing step still made a call to
-// the account its DID routes to (PD-328): every change goes out in order at
+// the account its DID routes to: every change goes out in order at
 // the hang-up, each with the account the route set, as at a routing step.
 func TestGateSendsAnUnroutedCallThatReachedAnAccount(t *testing.T) {
 	e, _ := testEmitter(t)
@@ -472,7 +472,7 @@ func TestGateSendsACancelledInternalCall(t *testing.T) {
 
 // FreeSWITCH raises no CREATE for an INVITE refused at its digest
 // challenge (a scanner's), only the hang-up: it reached no account and is
-// never sent (on f1, about 110 a minute).
+// never sent (scanners send many a minute).
 func TestRefusedCallIsNeverSent(t *testing.T) {
 	e, _ := testEmitter(t)
 	feed(t, e, evHangupDone, lcRoot, 1, "Call-Direction", "inbound", "Hangup-Cause", "CALL_REJECTED",
@@ -516,7 +516,7 @@ func TestBridgeReachesPeerLeg(t *testing.T) {
 	}
 }
 
-// A phone's transfer as FreeSWITCH 1.10.12 reports it on f1-dev (no sofia
+// A phone's transfer as FreeSWITCH 1.10.12 reports it (no sofia
 // transfer events): the leg the REFER came in on gets
 // transfer_disposition=recv_replace, once per transfer; the other legs'
 // dispositions (replaced, bridge) and a dialplan transfer (bl_xfer in
@@ -678,7 +678,7 @@ func TestEventConnWriterClosesOnFailure(t *testing.T) {
 	}
 }
 
-// A queue's agents as mod_callcenter reports them on f1-dev: it originates
+// A queue's agents as mod_callcenter reports them: it originates
 // each agent with no session (no originator variable), and joins the one who
 // answers to the caller by uuid_bridge, which gives that leg the caller as
 // its originator caller profile (Other-Type: originator), so mod_xml_cdr

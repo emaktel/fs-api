@@ -177,7 +177,7 @@ func (s *snapshotter) read(stream string) ([]snapshotLeg, error) {
 
 // snapshotLegs builds the snapshot from channel dumps. A single-leg call
 // that is neither routed nor answered is left out: the gate would still be
-// holding it (§2), and it is sent at its end if it reached an account.
+// holding it, and it is sent at its end if it reached an account.
 func snapshotLegs(dumps []map[string]any) []snapshotLeg {
 	type entry struct {
 		leg   snapshotLeg

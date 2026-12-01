@@ -1,17 +1,18 @@
 #!/bin/bash
-# Builds fs-api from this checkout and deploys it on this box, rolling back by itself if the new binary isn't healthy.
-# Usage: sudo ./dev-deploy.sh   (in the box's checkout, after git pull --ff-only origin main as the checkout's owner)
+# Builds fs-api from this checkout and deploys it on this server, rolling back by itself if the new binary isn't healthy.
+# Usage: sudo ./dev-deploy.sh   (in the checkout, after git pull --ff-only origin main as the checkout's owner)
 #
 # The build runs while the old fs-api still serves; the restart is the only gap (SIGTERM sends the last live-call batch
-# first). The binary is static (CGO_ENABLED=0): f1 and f2 run Debian 11 (glibc 2.31), f1-dev Debian 12, and a cgo build
-# made on one fails on the other. The previous binary is kept as /usr/local/bin/fs-api.before-deploy.
+# first). The binary is static (CGO_ENABLED=0), so it runs on any glibc, whichever release built it. The previous binary
+# is kept as /usr/local/bin/fs-api.before-deploy.
 
 set -euo pipefail
 
 GO_BIN="/usr/local/go/bin/go"
 BIN="/usr/local/bin/fs-api"
 KEEP="/usr/local/bin/fs-api.before-deploy"
-HEALTH_URL="http://127.0.0.1:37274/health"
+PORT=37274
+HEALTH_URL="http://127.0.0.1:${PORT}/health"
 HEALTH_WAIT_SEC=15
 
 if [ ! -x "$GO_BIN" ]; then
@@ -34,12 +35,32 @@ if ! grep -q "not a dynamic executable" <<< "$LDD_OUT"; then
 fi
 sha256sum builds/fs-api
 
-# Healthy: the unit is active and /health answers "healthy" with the service's own bearer token (it refuses a request
-# without one wherever tokens are set).
+# The bearer token fs-api accepts, as systemd hands it to the service: the unit's Environment, then every
+# EnvironmentFile in order, the last definition winning. The first FSAPI_AUTH_TOKENS entry, or nothing. Never printed.
+service_token() {
+    local value="" line file
+    line=$(systemctl show fs-api -p Environment --value | tr ' ' '\n' | sed -n 's/^FSAPI_AUTH_TOKENS=//p' | tail -1)
+    [ -n "$line" ] && value=$line
+    while read -r file; do
+        [ -r "$file" ] || continue
+        line=$(sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?FSAPI_AUTH_TOKENS=//p' "$file" | tail -1)
+        [ -n "$line" ] && value=$line
+    done < <(systemctl show fs-api -p EnvironmentFiles --value | grep -o '/[^ ]*')
+    value=${value#\"}; value=${value%\"}; value=${value#\'}; value=${value%\'}
+    printf '%s' "${value%%,*}"
+}
+
+# Healthy: the unit is active, and /health answers "healthy" with the service's token; with no token set (fs-api then
+# authenticates nobody and serves openly), active and listening on its port.
 healthy() {
     local token
-    token=$(systemctl show fs-api -p Environment | grep -o 'FSAPI_AUTH_TOKENS=[^ ]*' | cut -d= -f2 | cut -d, -f1 || true)
-    systemctl is-active --quiet fs-api && curl -sf -H "Authorization: Bearer ${token}" "$HEALTH_URL" | grep -q '"healthy"'
+    token=$(service_token)
+    systemctl is-active --quiet fs-api || return 1
+    if [ -n "$token" ]; then
+        curl -sf -H "Authorization: Bearer ${token}" "$HEALTH_URL" | grep -q '"healthy"'
+    else
+        ss -Hltn "sport = :${PORT}" | grep -q .
+    fi
 }
 
 wait_healthy() {

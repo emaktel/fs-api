@@ -10,14 +10,14 @@ import (
 )
 
 // liveCallConfig is read once at start: turning the emitter off on a box
-// is LIVE_CALL_EMITTER=off in /etc/emak/fs-api.env and a restart.
+// is LIVE_CALL_EMITTER=off in the service's environment and a restart.
 type liveCallConfig struct {
 	ingestBase string
 	key        string
 }
 
 // liveCallConfigFrom: the emitter runs only with LIVE_CALL_EMITTER=on and
-// the shared PostgREST read-write URL and key (/etc/emak/shared.env).
+// the PostgREST read-write URL and key (POSTGREST_RW_DB_URL, POSTGREST_KEY).
 func liveCallConfigFrom(get func(string) string) (cfg liveCallConfig, on bool, err error) {
 	switch v := strings.TrimSpace(get("LIVE_CALL_EMITTER")); v {
 	case "", "off":

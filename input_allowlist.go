@@ -15,8 +15,8 @@ import (
 // and its own separators, so a value outside its shape is part of the command,
 // not data. Each value is matched against the shape its callers actually send
 // and anything else is refused with 400 (respondError logs it) before a
-// command is built. The SvelteKit proxies apply the same allowlists
-// (src/lib/server/fsApiAllowlist.ts in fusion-svelte); this is the backstop.
+// command is built. A client may apply the same allowlists before it
+// calls; this is the backstop.
 
 var (
 	// A hangup cause name (NORMAL_CLEARING) or a Q.850 code.

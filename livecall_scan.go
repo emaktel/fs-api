@@ -26,7 +26,7 @@ func init() {
 // scanFields reads only scannedFields from a text/event-plain body. An
 // event the broadcasts don't take needs nothing more, and the full parse
 // of a body (about 150 headers, every channel variable) costs ten times
-// as much (§9, the box's budget).
+// as much (README: Budget).
 func scanFields(body []byte) fieldGetter {
 	found := make(map[string]string, 32)
 	for len(body) > 0 {

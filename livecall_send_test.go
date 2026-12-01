@@ -202,7 +202,7 @@ func TestSnapshotLegs(t *testing.T) {
 		dump("Unique-ID", lcOther, "Call-Direction", "inbound", "Answer-State", "ringing", "Channel-Call-State", "RINGING",
 			"variable_current_application", "playback"),
 		// A queue's caller hearing its place in line: answered, between the queue's applications. Listed, or the
-		// database takes a restart's snapshot as its end (f1, 2026-11-30).
+		// database takes a restart's snapshot as its end.
 		dump("Unique-ID", lcBleg2, "Call-Direction", "inbound", "Answer-State", "answered", "Channel-Call-State", "ACTIVE",
 			"variable_emak_call_id", lcBleg2, "variable_current_application", "playback", "variable_current_application_data", "phrase:queue_position"),
 	})
@@ -220,8 +220,7 @@ func TestSnapshotLegs(t *testing.T) {
 // A restart's snapshot can list a channel that already hung up: show
 // channels keeps it while FreeSWITCH tears it down, and its hangup was read
 // before the marker. The snapshot must say it ended, or the ingest, taking
-// the snapshot as the state at its later watermark, reopens it (f1, call
-// a2107326, 2026-11-28).
+// the snapshot as the state at its later watermark, reopens it.
 func TestSnapshotOfAHangingUpChannel(t *testing.T) {
 	srv := newIngestServer(t)
 	frame := func(name, leg string, seq int64, extra ...string) string {
@@ -285,7 +284,7 @@ func TestSnapshotOfAHangingUpChannel(t *testing.T) {
 }
 
 // Through the event socket: a caller who hangs up before the first routing
-// step reaches the ingest when the route named an account (PD-328), and a
+// step reaches the ingest when the route named an account, and a
 // call to a number no destination matches never does.
 func TestShortCallsReachTheIngest(t *testing.T) {
 	srv := newIngestServer(t)

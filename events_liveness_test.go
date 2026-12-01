@@ -43,7 +43,7 @@ func waitSubscribed(t *testing.T, fs *fakeFreeSWITCH, want int) {
 
 // The event subscription must survive a FreeSWITCH connection that ends
 // without a disconnect-notice. eslgo never reported that case, so the
-// subscriber used to wait on a dead connection forever (f1, f1-dev).
+// subscriber used to wait on a dead connection forever.
 func TestEventSubscriberRedialsDeadConnection(t *testing.T) {
 	for _, tc := range []struct {
 		name string

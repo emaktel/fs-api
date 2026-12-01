@@ -27,7 +27,7 @@ var (
 
 	// The extension-to-user resolve endpoint is a PostgREST RPC on the read-only API and its
 	// bearer is the PostgREST key. They default to the values every call-server service shares
-	// (POSTGREST_RO_DB_URL and POSTGREST_KEY, from /etc/emak/shared.env); RESOLVE_URL and
+	// (POSTGREST_RO_DB_URL and POSTGREST_KEY); RESOLVE_URL and
 	// RESOLVE_SECRET still win when set (the older per-service settings).
 	RESOLVE_URL, RESOLVE_SECRET = resolveConfig(os.Getenv)
 )
@@ -43,7 +43,7 @@ func main() {
 	channelDumps := newESLSerialClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
 	handler := NewAPIHandler(ESL_HOST, ESL_PORT, ESL_PASSWORD, channelDumps)
 
-	// The live call state emitter (fusion-svelte docs/live-call-state.md §2),
+	// The live call state emitter (README: Live call state emitter),
 	// beside the broadcasts until the app switches to it.
 	var live *liveCallEmitter
 	liveCfg, liveOn, err := liveCallConfigFrom(os.Getenv)

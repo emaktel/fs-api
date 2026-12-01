@@ -1,6 +1,6 @@
 package main
 
-// The live call state emitter: fusion-svelte docs/live-call-state.md §2.
+// The live call state emitter (README: Live call state emitter).
 // The read loop turns each ESL event into at most one leg change (filter),
 // holds a root's changes until its first routing step or its end (gate) and
 // appends them in read order to a bounded queue; the sender ships the queue in batches to
@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	// liveCallSubscription adds what leg facts need (§2) to the legacy
+	// liveCallSubscription adds what leg facts need to the legacy
 	// broadcasts' five events, which stay subscribed until the app switch.
 	liveCallSubscription = "event plain CHANNEL_CREATE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER " +
 		"CHANNEL_BRIDGE CHANNEL_UNBRIDGE CHANNEL_HOLD CHANNEL_UNHOLD CHANNEL_EXECUTE CHANNEL_HANGUP " +
@@ -131,8 +131,9 @@ type legInfo struct {
 	Originator optString `json:"originator"`
 	CreatedAt  optMicros `json:"created_at"`
 	AnsweredAt optMicros `json:"answered_at"`
-	// Relay marks a leg that came from our other box (X-EMAK-Call-Id, §3);
-	// that header doesn't exist yet, so no leg is one.
+	// Relay marks a leg that came from another call server of the same
+	// installation (X-EMAK-Call-Id); nothing sets that header yet, so no leg
+	// is one.
 	Relay bool `json:"relay"`
 }
 
@@ -282,8 +283,8 @@ func factsFrom(get fieldGetter) legFacts {
 	return f.normalize()
 }
 
-// keptApp: whether an application changes a leg fact (§2), and whether it
-// is a routing step, the moment a root's accounts are settled (§2, the
+// keptApp: whether an application changes a leg fact, and whether it
+// is a routing step, the moment a root's accounts are settled (the
 // account gate). FusionPBX runs voicemail, ring groups and surveys as Lua.
 func keptApp(app, data string) (kept, routing bool) {
 	if r, ok := keptApplications[app]; ok {
@@ -315,7 +316,7 @@ var keptApplications = map[string]bool{
 }
 
 // liveCallFilters are the ESL filter lines that keep, inside FreeSWITCH,
-// the CHANNEL_EXECUTE of other applications from ever reaching fs-api (§9):
+// the CHANNEL_EXECUTE of other applications from ever reaching fs-api:
 // they are most of the stream, and FreeSWITCH serializes each event it
 // sends. Filters are OR'd per header, so every subscribed event name is
 // one too.
@@ -360,7 +361,7 @@ type legState struct {
 // its first routing step or its answer, whichever comes first. An answered
 // call is being handled (a fax received, a feature code's prompts) and the
 // record will list it; by then the DID route has set its account. A root
-// that ends first is sent too when it reached an account (PD-328).
+// that ends first is sent too when it reached an account.
 type callGate struct {
 	released bool
 	held     []*legChange
@@ -449,7 +450,7 @@ func parseInt(s string) int64 {
 }
 
 // noteSeq counts an Event-Sequence not higher than the one read before it
-// in the same stream (§2, Order).
+// in the same stream (README: Order).
 func (e *liveCallEmitter) noteSeq(stream string, seq int64) {
 	if stream != e.stream {
 		e.stream, e.lastSeq = stream, seq
@@ -587,7 +588,7 @@ func (e *liveCallEmitter) filter(name string, get fieldGetter, seq, at int64) (*
 // transfer_disposition=recv_replace: blind (at its hangup, before the target
 // rings) and attended (as it's taken off hold). The others it writes are the
 // same transfer seen from elsewhere: replaced on the consultation leg, bridge
-// on the target's (f1-dev, FreeSWITCH 1.10.12). A dialplan transfer writes
+// on the target's (as FreeSWITCH 1.10.12 reports it). A dialplan transfer writes
 // none. A leg first met mid-call keeps what it carries unmarked: that
 // transfer was before the box saw it.
 func transferMarker(get fieldGetter, st *legState, known bool) optString {
@@ -643,7 +644,7 @@ func (e *liveCallEmitter) callOf(get fieldGetter, leg string, st *legState) stri
 	return leg
 }
 
-// admit applies the account gate (§2) and appends to the queue.
+// admit applies the account gate and appends to the queue.
 func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 	g := e.gates[ch.Call]
 	isRoot := ch.Leg == ch.Call
@@ -662,7 +663,7 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 	case g == nil && rootEnded && ch.first && direction == "inbound" && ch.Info.DomainName == "":
 		// A call refused before it began (a scanner's INVITE failing its
 		// digest challenge) raises its hang-up and no CREATE: it reached no
-		// account (PD-328).
+		// account.
 		e.stats.count("gate_no_account")
 	case g == nil:
 		e.q.append(ch)
@@ -679,7 +680,7 @@ func (e *liveCallEmitter) admit(ch *legChange, routing bool, direction string) {
 		}
 	case rootEnded:
 		// Every call that reached an account is one of its calls, however
-		// short (PD-328): FusionPBX names the account in domain_name, set by
+		// short: FusionPBX names the account in domain_name, set by
 		// the DID's route (inline, while the call routes) or, for a phone's
 		// call, by its directory entry. One that reached none (a number no
 		// destination matches) is nobody's call.

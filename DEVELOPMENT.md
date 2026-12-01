@@ -20,10 +20,10 @@ FreeSWITCH Call Control API (fs-api) - A Go-based REST API for controlling FreeS
 
 ## dev-deploy.sh Script
 
-Deploys this checkout on the box (f1-dev, f1 and f2 alike):
-1. Vets, tests and builds while the running fs-api keeps serving; the binary is static (`CGO_ENABLED=0`), since f1 and f2 run Debian 11 and f1-dev Debian 12
+Deploys this checkout on the server it runs on:
+1. Vets, tests and builds while the running fs-api keeps serving; the binary is static (`CGO_ENABLED=0`), so it runs on any glibc
 2. Keeps the running binary as `/usr/local/bin/fs-api.before-deploy` and installs the new one (`install` replaces a running binary, which `cp` can't)
-3. Restarts the service and waits up to 15 s for it to be active and `/health` to answer healthy with the service's own token
+3. Restarts the service and waits up to 15 s for it to be healthy: active, and `/health` answering healthy with the service's own bearer token (the first `FSAPI_AUTH_TOKENS` entry, read from the unit's `Environment` and every `EnvironmentFile`), or, with no token set, active and listening on 37274
 4. Rolls back to the kept binary by itself when it isn't, and exits 1
 
 Run: `sudo ./dev-deploy.sh`
