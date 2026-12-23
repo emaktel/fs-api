@@ -1208,6 +1208,21 @@ func (h *APIHandler) waitForConferenceJoin(legs []string, room string) bool {
 	return false
 }
 
+// waitForPark polls until a leg whose partner was just moved away is parked (park_after_bridge),
+// for a second at most. A transfer sent while its bridge is still ending is replaced by that park:
+// the leg would stay parked, alone, and never join.
+func (h *APIHandler) waitForPark(leg string) {
+	const attempts = 20
+	const interval = 50 * time.Millisecond
+	for i := 0; i < attempts; i++ {
+		info, err := h.getCallContext(leg)
+		if err != nil || !info.Found || info.ChannelState == "CS_PARK" {
+			return
+		}
+		time.Sleep(interval)
+	}
+}
+
 // sanitizeCallerIDNumber keeps only valid caller-ID-number characters (digits and a leading
 // +). This both prevents argument injection and avoids spaces, which would break the bgdial
 // dialstring parsing.
@@ -1270,7 +1285,8 @@ func buildConferenceDialString(tollAllow, cidNum, context, dest string) string {
 //     channel var and silently degrades to moving only one leg when that var is empty/stale,
 //     leaving the partner's bridge to end → hangup_after_bridge (default true) drops it. Instead
 //     we resolve the partner explicitly, pre-arm park_after_bridge=true on both legs (park is
-//     evaluated before hangup, so a torn-down leg is HELD not dropped), and transfer each leg.
+//     evaluated before hangup, so a torn-down leg is HELD not dropped), and transfer each leg,
+//     the partner once it is parked.
 //   - uuid_transfer is ASYNC, so we POLL conference_name until both legs have joined rather than
 //     reading once (which races the join → false failure).
 //   - Joining via the `conference:` named-bridge form sets CFLAG_BRIDGE_TO, which (together with
@@ -1375,7 +1391,10 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Move each leg into the room explicitly via the `conference:` named-bridge form.
-		for _, leg := range legs {
+		for i, leg := range legs {
+			if i > 0 {
+				h.waitForPark(leg)
+			}
 			if _, err := h.eslClient.SendCommand(fmt.Sprintf("api uuid_transfer %s conference:%s@%s inline", leg, room, conferenceProfile)); err != nil {
 				h.respondError(w, r, fmt.Sprintf("Failed to start conference: %v", err), h.getErrorStatusCode(err))
 				return

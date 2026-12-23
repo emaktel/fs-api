@@ -30,6 +30,7 @@ type CallContextInfo struct {
 	DomainName             string
 	ConferenceName         string
 	BridgeUUID             string
+	ChannelState           string
 	OutboundCallerIDNumber string
 }
 
@@ -101,6 +102,7 @@ func contextFromDump(callUUID string, dumpData map[string]any) *CallContextInfo 
 		DomainName:             str("variable_domain_name"),
 		ConferenceName:         str("variable_conference_name"),
 		BridgeUUID:             str("variable_bridge_uuid"),
+		ChannelState:           str("Channel-State"),
 		OutboundCallerIDNumber: str("variable_outbound_caller_id_number"),
 	}
 }

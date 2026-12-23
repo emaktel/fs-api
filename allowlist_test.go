@@ -85,14 +85,37 @@ type fakeDumps struct {
 	calls map[string]map[string]any
 	// left, when set for a call, is how many more dumps succeed before it is gone.
 	left map[string]int
+	// parking, when set for a call, is how many more dumps find its bridge still ending before it is parked.
+	parking map[string]int
 }
 
 func newFakeDumps(domains map[string]string) *fakeDumps {
-	d := &fakeDumps{calls: map[string]map[string]any{}}
+	d := &fakeDumps{calls: map[string]map[string]any{}, parking: map[string]int{}}
 	for call, domain := range domains {
 		d.calls[call] = map[string]any{"Unique-ID": call, "variable_accountcode": domain, "variable_domain_name": domain}
 	}
 	return d
+}
+
+// leave ends the bridge of a call moved away: its partner is parked a few dumps later.
+func (d *fakeDumps) leave(call string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if partner, ok := d.calls[call]["variable_bridge_uuid"].(string); ok && d.calls[partner]["Channel-State"] == "CS_EXCHANGE_MEDIA" {
+		d.parking[partner] = 3
+	}
+}
+
+func (d *fakeDumps) isLeft(call string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.parking[call] > 0
+}
+
+func (d *fakeDumps) get(call, key string) any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls[call][key]
 }
 
 func (d *fakeDumps) set(call, key, value string) {
@@ -113,6 +136,14 @@ func (d *fakeDumps) ChannelDump(_ context.Context, callUUID string) (map[string]
 	}
 	if !ok {
 		return nil, errChannelGone
+	}
+	if n, ending := d.parking[callUUID]; ending {
+		if n--; n == 0 {
+			vars["Channel-State"] = "CS_PARK"
+			delete(d.parking, callUUID)
+		} else {
+			d.parking[callUUID] = n
+		}
 	}
 	out := map[string]any{}
 	for k, v := range vars {
@@ -165,10 +196,15 @@ func newAllowlistHandler() (*APIHandler, *recordingESL) {
 func newAllowlistHandlerWithDumps() (*APIHandler, *recordingESL, *fakeDumps) {
 	dumps := newFakeDumps(map[string]string{alCall: alDomain, alCall2: alDomain, alCallB: alOther})
 	esl := &recordingESL{}
-	// A conference transfer joins the leg to the room, as FreeSWITCH would.
+	// A conference transfer joins the leg to the room and, a moment later, parks the partner it leaves, as FreeSWITCH
+	// would; one sent to a partner whose bridge is still ending is lost to that park.
 	esl.reply = func(cmd string) (string, error) {
 		if f := strings.Fields(cmd); len(f) == 5 && f[1] == "uuid_transfer" && strings.HasPrefix(f[3], "conference:") {
+			if dumps.get(f[2], "Channel-State") == "CS_EXCHANGE_MEDIA" && dumps.isLeft(f[2]) {
+				return "+OK", nil
+			}
 			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone"))
+			dumps.leave(f[2])
 		}
 		return "+OK", nil
 	}
@@ -329,6 +365,20 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 	}
 	if got := esl.writes(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("commands\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// The partner is moved only once its own bridge has ended and parked it: a
+// transfer sent before is lost, and it never joins.
+func TestConferencePartnerIsMovedOnceParked(t *testing.T) {
+	h, _, dumps := newAllowlistHandlerWithDumps()
+	dumps.set(alCall, "variable_bridge_uuid", alCall2)
+	dumps.set(alCall2, "Channel-State", "CS_EXCHANGE_MEDIA")
+	if rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "1001"}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got := dumps.get(alCall2, "variable_conference_name"); got != "sp-"+alCall {
+		t.Fatalf("the partner is in %v", got)
 	}
 }
 
