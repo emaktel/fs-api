@@ -70,7 +70,10 @@ type RingCallData struct {
 	Extension         string `json:"extension"`
 	Domain            string `json:"domain"`
 	DestinationNumber string `json:"destinationNumber"`
-	Timestamp         int64  `json:"timestamp"`
+	// CalledNumber is what the caller dialed, before any ring group or menu: the line the call came
+	// in on (calledNumber).
+	CalledNumber string `json:"calledNumber,omitempty"`
+	Timestamp    int64  `json:"timestamp"`
 }
 
 // ringRegistration tracks a b-leg so answer/hangup events can be forwarded to the users.
@@ -177,6 +180,9 @@ type EventSubscriber struct {
 
 	// live is the live call state emitter, nil when it is off.
 	live *liveCallEmitter
+
+	// channelDumps reads the caller's leg of a call that rings.
+	channelDumps channelDumper
 }
 
 // EventSubscriberConfig holds configuration for the event subscriber.
@@ -192,6 +198,8 @@ type EventSubscriberConfig struct {
 	ResolveSecret string
 
 	Live *liveCallEmitter
+
+	ChannelDumps channelDumper
 }
 
 func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
@@ -212,6 +220,7 @@ func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
 		httpClient:      &http.Client{Timeout: 5 * time.Second},
 		retryBaseDelay:  defaultBroadcastRetryBaseDelay,
 		live:            cfg.Live,
+		channelDumps:    cfg.ChannelDumps,
 	}
 }
 
@@ -587,7 +596,16 @@ func (es *EventSubscriber) handleExtensionRing(event *eslgo.Event, callUUID, dom
 		return
 	}
 
-	extension := eslDecode(event.Headers.Get("Caller-Destination-Number"))
+	// The phone behind a loopback rings on a leg of its own.
+	if strings.HasPrefix(eslDecode(event.Headers.Get("Channel-Name")), "loopback/") {
+		return
+	}
+
+	// What was dialed as user/<extension>: the phone may have registered under another name, as a browser does.
+	extension := eslDecode(event.Headers.Get("variable_dialed_user"))
+	if extension == "" {
+		extension = eslDecode(event.Headers.Get("Caller-Destination-Number"))
+	}
 	callerIDNumber := eslDecode(event.Headers.Get("Caller-Caller-ID-Number"))
 	callerIDName := eslDecode(event.Headers.Get("Caller-Caller-ID-Name"))
 	alegUUID := event.Headers.Get("Other-Leg-Unique-ID")
@@ -638,9 +656,34 @@ func (es *EventSubscriber) handleExtensionRing(event *eslgo.Event, callUUID, dom
 		Timestamp:         time.Now().Unix(),
 	}
 
-	for _, t := range tenants {
-		go es.broadcastRing(t, data)
+	go func() {
+		data.CalledNumber = es.calledNumber(alegUUID)
+		for _, t := range tenants {
+			go es.broadcastRing(t, data)
+		}
+	}()
+}
+
+// calledNumberTimeout is the longest a ring waits to say what was dialed.
+const calledNumberTimeout = 500 * time.Millisecond
+
+// calledNumber is what the caller dialed. FusionPBX keeps it on the caller's leg as caller_destination, which
+// FreeSWITCH doesn't pass on to the legs that ring; "" when that leg is gone or doesn't have it.
+func (es *EventSubscriber) calledNumber(alegUUID string) string {
+	if es.channelDumps == nil || alegUUID == "" {
+		return ""
 	}
+	ctx, cancel := context.WithTimeout(es.lifecycleCtx(), calledNumberTimeout)
+	defer cancel()
+	dump, err := es.channelDumps.ChannelDump(ctx, alegUUID)
+	if err != nil {
+		if !errors.Is(err, errChannelGone) {
+			log.Printf("[Events] The number dialed on call %s is unknown: %v", alegUUID, err)
+		}
+		return ""
+	}
+	number, _ := dump["variable_caller_destination"].(string)
+	return number
 }
 
 // handleRingLifecycle forwards answer/hangup events for tracked b-legs so the

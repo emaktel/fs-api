@@ -269,11 +269,14 @@ func wantCallState(bleg, state, cause, domain string, users ...string) map[strin
 
 // incoming_call + call_state: an extension's b-leg rings every user the
 // resolve returns, stamped with the extension's tenant (the resolve's
-// domain_uuid); answer/hangup of a tracked b-leg follows to the same users.
+// domain_uuid) and naming the number the caller dialed, from the a-leg;
+// answer/hangup of a tracked b-leg follows to the same users.
 func TestExtensionRingPayloads(t *testing.T) {
 	worker := newCaptureServer(t)
 	resolver, reqs, resolveBodies := newResolveServer(t, http.StatusOK, twoUsersOneTenant())
-	es := newHandlerSubscriber(t, EventSubscriberConfig{BroadcastURL: worker.URL, ResolveURL: resolver.URL, ResolveSecret: "resolve-test"})
+	dumps := newFakeDumps(nil)
+	dumps.add(fxCallA, "caller_destination", "15145550111")
+	es := newHandlerSubscriber(t, EventSubscriberConfig{BroadcastURL: worker.URL, ResolveURL: resolver.URL, ResolveSecret: "resolve-test", ChannelDumps: dumps})
 
 	es.handleEvent(extensionRingEvent(fxBleg1, fxCallA))
 
@@ -290,7 +293,9 @@ func TestExtensionRingPayloads(t *testing.T) {
 	}
 
 	ring := worker.next(t)
-	assertWire(t, ring, wantIncomingCall(fxBleg1, fxDomainA, fxUser1, fxUser2))
+	want := wantIncomingCall(fxBleg1, fxDomainA, fxUser1, fxUser2)
+	want["data"].(map[string]any)["calledNumber"] = "15145550111"
+	assertWire(t, ring, want)
 	recordFixture(t, "fs-api.json", "incoming_call", ring)
 
 	// A second b-leg for the same a-leg/extension is tracked but not re-popped.
@@ -339,6 +344,41 @@ func captureLog(t *testing.T) *lockedBuffer {
 	log.SetOutput(b)
 	t.Cleanup(func() { log.SetOutput(prev) })
 	return b
+}
+
+// A caller who has hung up, or whose leg doesn't say what they dialed, still rings.
+func TestExtensionRingWithoutTheNumberDialed(t *testing.T) {
+	worker := newCaptureServer(t)
+	resolver, _, _ := newResolveServer(t, http.StatusOK, twoUsersOneTenant())
+	dumps := newFakeDumps(map[string]string{fxCallA: "acme.example.com"})
+	es := newHandlerSubscriber(t, EventSubscriberConfig{BroadcastURL: worker.URL, ResolveURL: resolver.URL, ChannelDumps: dumps})
+	es.handleEvent(extensionRingEvent(fxBleg1, fxCallA))
+	assertWire(t, worker.next(t), wantIncomingCall(fxBleg1, fxDomainA, fxUser1, fxUser2))
+	dumps.remove(fxCallA)
+	es.handleEvent(extensionRingEvent(fxBleg2, "a1b2c3d4-0000-4000-8000-0000000000ee"))
+	assertWire(t, worker.next(t), wantIncomingCall(fxBleg2, fxDomainA, fxUser1, fxUser2))
+}
+
+// The extension is the one dialed, whatever name its phone registered under, and its phone's leg is the one that rings.
+func TestExtensionRingFindsThePhonesLeg(t *testing.T) {
+	worker := newCaptureServer(t)
+	resolver, _, resolveBodies := newResolveServer(t, http.StatusOK, twoUsersOneTenant())
+	es := newHandlerSubscriber(t, EventSubscriberConfig{BroadcastURL: worker.URL, ResolveURL: resolver.URL})
+
+	loopback := extensionRingEvent(fxBleg2, "")
+	loopback.Headers.Set("Channel-Name", "loopback%2F101-a")
+	es.handleEvent(loopback)
+	worker.none(t, 200*time.Millisecond)
+
+	browser := extensionRingEvent(fxBleg1, fxCallA)
+	browser.Headers.Set("Channel-Name", "sofia/internal/q7w2e9r1%40c4v8b2n6.invalid")
+	browser.Headers.Set("Caller-Destination-Number", "q7w2e9r1")
+	browser.Headers.Set("variable_dialed_user", "101")
+	es.handleEvent(browser)
+	assertWire(t, worker.next(t), wantIncomingCall(fxBleg1, fxDomainA, fxUser1, fxUser2))
+	if asked := string(<-resolveBodies); !strings.Contains(asked, `"p_extension":"101"`) {
+		t.Fatalf("resolve asked %s", asked)
+	}
 }
 
 // A failed resolve sends nothing and says why in the log (the status code,

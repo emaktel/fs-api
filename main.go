@@ -38,8 +38,9 @@ const serverWriteTimeout = 120 * time.Second
 
 func main() {
 	// One serialized ESL connection for the commands whose reply decides who a
-	// call or agent belongs to: uuid_dump (call authorization and details) and
-	// the agent list (call-center agent ownership).
+	// call or agent belongs to: uuid_dump (call authorization and details, what
+	// a ringing call's caller dialed) and the agent list (call-center agent
+	// ownership).
 	channelDumps := newESLSerialClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
 	handler := NewAPIHandler(ESL_HOST, ESL_PORT, ESL_PASSWORD, channelDumps)
 
@@ -66,6 +67,7 @@ func main() {
 		ResolveURL:      RESOLVE_URL,
 		ResolveSecret:   RESOLVE_SECRET,
 		Live:            live,
+		ChannelDumps:    channelDumps,
 	})
 	handler.eventSubscriber = eventSub
 
@@ -101,6 +103,8 @@ func main() {
 	v1.HandleFunc("/calls/{uuid}/dtmf", handler.SendDTMF).Methods("POST")
 	v1.HandleFunc("/calls/{uuid}/park", handler.ParkCall).Methods("POST")
 	v1.HandleFunc("/calls/{uuid}/conference", handler.AddToConference).Methods("POST")
+	v1.HandleFunc("/calls/{uuid}/conference", handler.ListConferenceParticipants).Methods("GET")
+	v1.HandleFunc("/calls/{uuid}/conference/{participant}", handler.RemoveConferenceParticipant).Methods("DELETE")
 	v1.HandleFunc("/calls/originate", handler.OriginateCall).Methods("POST")
 	v1.HandleFunc("/calls", handler.ListCalls).Methods("GET")
 	v1.HandleFunc("/calls/{uuid}", handler.GetCallDetails).Methods("GET")

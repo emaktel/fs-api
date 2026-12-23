@@ -115,6 +115,19 @@ func (d *fakeDumps) set(call, key, value string) {
 	d.calls[call][key] = value
 }
 
+// add makes a leg with that one variable, and remove hangs one up.
+func (d *fakeDumps) add(call, variable, value string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls[call] = map[string]any{"Unique-ID": call, "variable_" + variable: value}
+}
+
+func (d *fakeDumps) remove(call string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.calls, call)
+}
+
 func (d *fakeDumps) ChannelDump(_ context.Context, callUUID string) (map[string]any, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -190,7 +203,7 @@ func newAllowlistHandlerWithDumps() (*APIHandler, *recordingESL, *fakeDumps) {
 	// A conference transfer joins the leg to the room, as FreeSWITCH would.
 	esl.reply = func(cmd string) (string, error) {
 		if f := strings.Fields(cmd); len(f) == 5 && f[1] == "uuid_transfer" && strings.HasPrefix(f[3], "conference:") {
-			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone"))
+			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone+flags{mintwo}"))
 		}
 		return "+OK", nil
 	}
@@ -212,6 +225,9 @@ func serve(h *APIHandler, method, path, contexts string, body any) *httptest.Res
 	v1.HandleFunc("/calls/{uuid}/dtmf", h.SendDTMF).Methods("POST")
 	v1.HandleFunc("/calls/{uuid}/park", h.ParkCall).Methods("POST")
 	v1.HandleFunc("/calls/{uuid}/conference", h.AddToConference).Methods("POST")
+	v1.HandleFunc("/calls/{uuid}/conference", h.ListConferenceParticipants).Methods("GET")
+	v1.HandleFunc("/calls/{uuid}/conference/{participant}", h.RemoveConferenceParticipant).Methods("DELETE")
+	v1.HandleFunc("/calls", h.ListCalls).Methods("GET")
 	v1.HandleFunc("/calls/{uuid}", h.GetCallDetails).Methods("GET")
 	cc := v1.PathPrefix("/callcenter").Subrouter()
 	cc.HandleFunc("/queues/{queue_name}/agents/count", h.CCCountQueueAgents).Methods("GET")
@@ -311,18 +327,23 @@ func TestCallControlLegitimateCallers(t *testing.T) {
 // The softphone's conference add on a call already in its room: the
 // destination is dialled through the call's own dialplan with the
 // extension's toll classes (spaces an admin typed around the commas trimmed)
-// and the outbound caller ID read from the call's own dump.
+// and its caller ID, inside and outside, read from the call's own dump. The
+// answer names the leg.
 func TestConferenceSoftphoneRequest(t *testing.T) {
 	for name, toll := range map[string]string{"plain list": "domestic,international", "spaced list": "domestic, international"} {
 		t.Run(name, func(t *testing.T) {
 			h, esl, dumps := newAllowlistHandlerWithDumps()
 			dumps.set(alCall, "variable_conference_name", "sp-"+alCall)
-			dumps.set(alCall, "variable_outbound_caller_id_number", "+15147386000")
+			dumps.set(alCall, "variable_outbound_caller_id_number", "+15145550199")
+			dumps.set(alCall, "variable_effective_caller_id_number", "201")
+			dumps.set(alCall, "variable_effective_caller_id_name", "Ana Roy")
+			withParticipantUUID(t, cfLeg)
 			rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "+15145550100", "tollAllow": toll})
-			if rec.Code != http.StatusOK {
+			var answer ConferenceAddedResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil || rec.Code != http.StatusOK || answer.ParticipantUUID != cfLeg {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body)
 			}
-			want := "api conference sp-" + alCall + " bgdial [^^:loopback_export=toll_allow,outbound_caller_id_number:toll_allow=domestic,international:outbound_caller_id_number=+15147386000]loopback/+15145550100/" + alDomain
+			want := "api conference sp-" + alCall + " bgdial [^^:origination_uuid=" + cfLeg + ":conference_added_to=sp-" + alCall + ":toll_allow=domestic,international:effective_caller_id_number=201:effective_caller_id_name=Ana\\sRoy:outbound_caller_id_number=+15145550199:loopback_export=toll_allow,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/+15145550100/" + alDomain + ` 201 Ana\sRoy`
 			if w := esl.writes(); len(w) != 1 || w[0] != want {
 				t.Fatalf("commands %q\nwant %q", w, want)
 			}
@@ -335,6 +356,7 @@ func TestConferenceSoftphoneRequest(t *testing.T) {
 func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 	h, esl, dumps := newAllowlistHandlerWithDumps()
 	dumps.set(alCall, "variable_bridge_uuid", alCall2)
+	withParticipantUUID(t, cfLeg)
 	rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "1001"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
@@ -345,9 +367,9 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 		"api uuid_setvar " + alCall + " hangup_after_bridge false",
 		"api uuid_setvar " + alCall2 + " park_after_bridge true",
 		"api uuid_setvar " + alCall2 + " hangup_after_bridge false",
-		"api uuid_transfer " + alCall + " conference:" + room + "@softphone inline",
-		"api uuid_transfer " + alCall2 + " conference:" + room + "@softphone inline",
-		"api conference " + room + " bgdial loopback/1001/" + alDomain,
+		"api uuid_transfer " + alCall + " conference:" + room + "@softphone+flags{mintwo} inline",
+		"api uuid_transfer " + alCall2 + " conference:" + room + "@softphone+flags{mintwo} inline",
+		"api conference " + room + " bgdial [^^:origination_uuid=" + cfLeg + ":conference_added_to=" + room + "]loopback/1001/" + alDomain,
 	}
 	if got := esl.writes(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("commands\n got: %q\nwant: %q", got, want)
@@ -420,6 +442,50 @@ func TestCallDetailsReturnsTheRequestedCall(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.CallInfo["uuid"] != alCall || body.CallInfo["cid_num"] != "5145550199" {
 		t.Fatalf("call_info %v (%v)", body.CallInfo, err)
+	}
+}
+
+// A SIP client finds its own call by its SIP Call-ID, whichever leg it is, among its tenant's calls only.
+func TestListCallsBySIPCallID(t *testing.T) {
+	h, esl, dumps := newAllowlistHandlerWithDumps()
+	dumps.set(alCall, "variable_sip_call_id", "carrier-1")
+	dumps.set(alCall2, "variable_sip_call_id", "client-1")
+	dumps.set(alCallB, "variable_sip_call_id", "other-1")
+	esl.reply = func(cmd string) (string, error) {
+		switch cmd {
+		case "api show calls as json":
+			return `{"row_count":3,"rows":[
+				{"uuid":"` + alCallB + `","name":"sofia/internal/104@` + alOther + `","accountcode":"` + alOther + `","b_uuid":""},
+				{"uuid":"a1b2c3d4-0000-4000-8000-0000000000a9","name":"loopback/200-a","accountcode":"` + alDomain + `","b_uuid":""},
+				{"uuid":"` + alCall + `","name":"sofia/external/+15145550199","accountcode":"` + alDomain + `","b_uuid":"` + alCall2 + `","b_name":"sofia/internal/104@` + alDomain + `"}]}`, nil
+		case "api show channels as json":
+			return `{"rows":[{"uuid":"` + alCall2 + `","context":"` + alDomain + `"}]}`, nil
+		}
+		return "+OK", nil
+	}
+	for id, want := range map[string]struct{ uuid, field string }{
+		"client-1":  {alCall, "b_sip_call_id"},
+		"carrier-1": {alCall, "sip_call_id"},
+		"other-1":   {},
+		"ended":     {},
+	} {
+		rec := serve(h, "GET", "/v1/calls?sip_call_id="+id, alDomain, nil)
+		var body struct {
+			RowCount int              `json:"row_count"`
+			Rows     []map[string]any `json:"rows"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || body.Rows == nil || body.RowCount != len(body.Rows) {
+			t.Fatalf("%s: status %d: %s", id, rec.Code, rec.Body)
+		}
+		if want.uuid == "" {
+			if len(body.Rows) != 0 {
+				t.Errorf("%s: found %v", id, body.Rows)
+			}
+			continue
+		}
+		if len(body.Rows) != 1 || body.Rows[0]["uuid"] != want.uuid || body.Rows[0][want.field] != id || body.Rows[0]["b_context"] != alDomain {
+			t.Errorf("%s: found %v", id, body.Rows)
+		}
 	}
 }
 

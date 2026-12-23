@@ -213,7 +213,8 @@ components:
         `initial_dest`, `initial_dialplan`, `initial_context` (and their
         `b_`-prefixed B-leg counterparts when a B-leg exists). Fields are
         omitted for legs whose channel row is not currently in the channels
-        table.
+        table. A call found by its SIP Call-ID carries it as `sip_call_id`
+        (A-leg) or `b_sip_call_id` (B-leg).
 
     ListCallsResponse:
       type: object
@@ -370,6 +371,40 @@ components:
             SvelteKit softphone reads them from the user's own extension; the public calls_v2
             proxy never forwards one), so the loopback dial is gated by the same dialplan toll
             rules a normal outbound call gets. Empty for internal-extension adds.
+
+    ConferenceAdded:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [success]
+        message:
+          type: string
+        participant_uuid:
+          type: string
+          format: uuid
+          description: The participant's leg, from its first ring until it leaves
+
+    ConferenceParticipants:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [success]
+        conference:
+          type: string
+          description: The room, `sp-<uuid>`
+        participants:
+          type: array
+          items:
+            type: object
+            properties:
+              uuid:
+                type: string
+                format: uuid
+              state:
+                type: string
+                enum: [joined, ringing, ended]
 
     BridgeRequest:
       type: object
@@ -737,6 +772,18 @@ paths:
       operationId: listCalls
       parameters:
         - $ref: "#/components/parameters/XAllowedContextsRequired"
+        - name: sip_call_id
+          in: query
+          required: false
+          description: >
+            Return only the call that has a leg with this SIP Call-ID, or no
+            row when there is none. This is how a SIP client, which knows its
+            Call-ID but not the channel's UUID, finds its own call. The row
+            says which leg it is: `sip_call_id` for the A-leg,
+            `b_sip_call_id` for the B-leg.
+          schema:
+            type: string
+          example: 7f3k2m9qv1c8@198.51.100.7
       responses:
         "200":
           description: Calls retrieved
@@ -855,9 +902,12 @@ paths:
         per-call room `sp-<uuid>` on the `softphone` conference profile, one `uuid_transfer` per
         leg (the partner's once its own bridge has ended), then dials `destination` into it via a
         loopback through the call's own dialplan
-        context; later adds reuse the room. A call in any other conference answers 409. The join
+        context; later adds reuse the room, which ends once one participant is left in it. The
+        participant sees the extension that adds them calling. A call in any other conference
+        answers 409. The join
         is verified and a 503 is returned if the profile is unavailable. The dial is
-        non-blocking — a 200 means the participant was queued, not yet connected.
+        non-blocking — a 200 means the participant was queued, not yet connected: the GET below
+        tells how it went.
       operationId: addToConference
       parameters:
         - $ref: "#/components/parameters/CallUUID"
@@ -877,7 +927,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                $ref: "#/components/schemas/ConferenceAdded"
         "400":
           $ref: "#/components/responses/BadRequest"
         "403":
@@ -894,6 +944,96 @@ paths:
           $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    get:
+      tags: [Calls]
+      summary: List the participants of the call's conference
+      description: >
+        Every leg that has joined the room fs-api started for the call, then each `participant`
+        asked about that hasn't: still ringing, or ended (declined, unanswered, or gone since).
+      operationId: listConferenceParticipants
+      parameters:
+        - $ref: "#/components/parameters/CallUUID"
+        - $ref: "#/components/parameters/XAllowedContexts"
+        - name: participant
+          in: query
+          description: A `participant_uuid` to report on even if it hasn't joined
+          schema:
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              format: uuid
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: The participants
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/X-Request-ID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConferenceParticipants"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The call isn't in a conference fs-api started, or that conference has ended
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorMessage"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/calls/{uuid}/conference/{participant}:
+    delete:
+      tags: [Calls]
+      summary: Remove a participant from the call's conference
+      description: Hangs up one leg of the call's conference, whether it has joined or still rings.
+      operationId: removeConferenceParticipant
+      parameters:
+        - $ref: "#/components/parameters/CallUUID"
+        - $ref: "#/components/parameters/XAllowedContexts"
+        - name: participant
+          in: path
+          required: true
+          description: The participant's leg; the call itself is hung up instead (400)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Participant removed
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/X-Request-ID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessMessage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The call isn't there, or the participant isn't in its conference
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorMessage"
+        "409":
+          description: The call isn't in a conference fs-api started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorMessage"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
   /v1/calls/bridge:
     post:

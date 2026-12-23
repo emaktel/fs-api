@@ -82,18 +82,22 @@ func validateOriginateInput(req *OriginateRequest) (string, []string, error) {
 }
 
 // fsVarValueArg encodes v as the value of a {..} variable inside an
-// `api originate` argument, so FreeSWITCH reads back exactly v (leading and
-// trailing spaces trimmed, as FreeSWITCH would). The value passes three
-// splitters (switch_utils.c), each of which unescapes once, so it is escaped
-// three times, innermost first:
+// `api originate` argument, so FreeSWITCH reads back exactly v.
+func fsVarValueArg(v string) string { return fsVarValue(v, ",") }
+
+// fsVarValue encodes v as the value of a {..} or [..] variable, in a list
+// separated by separator, inside an api command's argument, so FreeSWITCH
+// reads back exactly v (leading and trailing spaces trimmed, as FreeSWITCH
+// would). The value passes three splitters (switch_utils.c), each of which
+// unescapes once, so it is escaped three times, innermost first:
 //   - the variable's "key=value" split on '=' (pairs of apostrophes would
 //     otherwise be read as quotes): \ and \';
-//   - the {..} list split on ',': \ \' and \,;
-//   - the command split on ' ' (originate_function): \ \' and a space as \s.
-func fsVarValueArg(v string) string {
+//   - the list split on the separator: \ \' and the separator;
+//   - the command split on ' ': \ \' and a space as \s.
+func fsVarValue(v, separator string) string {
 	v = strings.TrimSpace(v)
 	v = fsEscape(v, `\'`, false)
-	v = fsEscape(v, `\',`, false)
+	v = fsEscape(v, `\'`+separator, false)
 	return fsEscape(v, `\'`, true)
 }
 

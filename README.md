@@ -8,8 +8,8 @@ This service provides a simple, stateless HTTP API for controlling FreeSWITCH ca
 
 ## Features
 
-- **34 API Endpoints**: 10 Call Control + 3 Query + 2 Registrations + 19 Callcenter Management
-  - Call Control: Hangup, Transfer, Bridge, Answer, Hold/Unhold, Record, DTMF, Park, Originate, Conference (add-people)
+- **36 API Endpoints**: 12 Call Control + 3 Query + 2 Registrations + 19 Callcenter Management
+  - Call Control: Hangup, Transfer, Bridge, Answer, Hold/Unhold, Record, DTMF, Park, Originate, Conference (add people, list them, remove one)
   - Query: List Calls, Call Details, FreeSWITCH Status
   - Registrations: List and count active SIP registrations, filtered by realm/domain
   - Callcenter: Queue CRUD, Agent CRUD, Tier CRUD, Member listing, counts
@@ -308,6 +308,8 @@ The following endpoints enforce context authorization when `X-Allowed-Contexts` 
 - ✅ `POST /v1/calls/{uuid}/dtmf` - Send DTMF
 - ✅ `POST /v1/calls/{uuid}/park` - Park call
 - ✅ `POST /v1/calls/{uuid}/conference` - Add a participant ("add people") in an fs-api `sp-<uuid>` room on the `softphone` profile; the bridged partner must be the same tenant; the caller's `toll_allow` gates external dial-out like a normal call
+- ✅ `GET /v1/calls/{uuid}/conference` - List the participants of the call's fs-api room
+- ✅ `DELETE /v1/calls/{uuid}/conference/{participant}` - Remove a participant; it must be in the call's own room, or ringing for it
 - ✅ `POST /v1/calls/bridge` - Bridge two calls (validates both UUIDs)
 - ✅ `POST /v1/calls/originate` - Originate call (validates context parameter)
 - ✅ All `/v1/callcenter/queues/*` endpoints - Validated by queue `name@domain`
@@ -380,6 +382,13 @@ curl -H "X-Allowed-Contexts: customer1.example.com" http://localhost:37274/v1/ca
 ```bash
 curl -H "X-Allowed-Contexts: customer1.example.com,customer2.example.com" http://localhost:37274/v1/calls
 ```
+
+**Find a call by its SIP Call-ID**:
+```bash
+curl -G -H "X-Allowed-Contexts: customer1.example.com" \
+  --data-urlencode "sip_call_id=7f3k2m9qv1c8@198.51.100.7" http://localhost:37274/v1/calls
+```
+A SIP client knows the Call-ID of its call but not the channel's UUID. The answer is the one call that has a leg with that Call-ID, or no row. The row says which leg it is: `sip_call_id` for the A-leg, `b_sip_call_id` for the B-leg.
 
 **Response (Success)**:
 ```json
@@ -898,8 +907,39 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
 ```json
 {
   "status": "success",
-  "message": "Queued 200 into conference sp-a1b2c3d4-e5f6-7890-1234-567890abcdef"
+  "message": "Queued 200 into conference sp-a1b2c3d4-e5f6-7890-1234-567890abcdef",
+  "participant_uuid": "0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a"
 }
+```
+
+`participant_uuid` is the participant's leg from its first ring until it leaves. The participant sees
+the extension that adds them calling (its `effective_caller_id_name` and `_number`), and an outside
+number sees what the extension's own calls present (its `outbound_caller_id_name` and `_number`).
+
+**Who is there**:
+```bash
+curl "http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcdef/conference?participant=0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a" \
+  -H "X-Allowed-Contexts: customer1.example.com"
+```
+```json
+{
+  "status": "success",
+  "conference": "sp-a1b2c3d4-e5f6-7890-1234-567890abcdef",
+  "participants": [
+    { "uuid": "a1b2c3d4-e5f6-7890-1234-567890abcdef", "state": "joined" },
+    { "uuid": "b7d1c2e3-1111-4222-8333-444455556666", "state": "joined" },
+    { "uuid": "0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a", "state": "ringing" }
+  ]
+}
+```
+Every leg that has joined is listed. A leg that hasn't is only known by its uuid, so ask about it with
+`participant` (repeatable, 20 at most): `ringing`, or `ended` once it declined, didn't answer or left.
+A call that isn't in a conference fs-api started, or whose conference has ended, answers `409`.
+
+**Removing someone**, whether they have joined or still ring:
+```bash
+curl -X DELETE http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcdef/conference/0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a \
+  -H "X-Allowed-Contexts: customer1.example.com"
 ```
 
 **Notes**:
@@ -916,11 +956,12 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
   ```
   The endpoint verifies the join (it reads `conference_name` until both legs have it) and returns
   `503` when it doesn't complete, as it doesn't without the profile.
-- Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone inline`, after
-  `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once it
-  is parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
-- Participants are dialed via background `conference … bgdial`, so `200` means **queued** —
-  routing/answer outcomes arrive asynchronously (e.g. via conference events), not in this response.
+- Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone+flags{mintwo} inline`,
+  after `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once
+  it is parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
+- `mintwo` ends the room, and the call left in it, once a single participant remains.
+- Participants are dialed via background `conference … bgdial`, so `200` means **queued**: ask who is
+  there to learn whether they answered.
 
 ---
 
@@ -1182,7 +1223,7 @@ fs-api subscribes to FreeSWITCH ESL events and can broadcast real-time call noti
 
 ### Event Types
 
-**Extension Ring Detection** — Detects b-legs ringing specific extensions (CHANNEL_CREATE, direction=outbound, domain context). When `RESOLVE_URL` is configured, resolves the extension to its users (and each user's tenant) via the REST endpoint, then broadcasts a targeted `incoming_call` event to those users, one broadcast per tenant, each carrying that tenant's `domainUuid`.
+**Extension Ring Detection** — Detects b-legs ringing specific extensions (CHANNEL_CREATE, direction=outbound, domain context): the extension is the one dialed as `user/<extension>`, whatever name its phone registered under, and a loopback leg is skipped, since the phone behind it rings on its own. When `RESOLVE_URL` is configured, resolves the extension to its users (and each user's tenant) via the REST endpoint, then broadcasts a targeted `incoming_call` event to those users, one broadcast per tenant, each carrying that tenant's `domainUuid`. Its `calledNumber` is the number the caller dialed, before any ring group or menu, where the dialplan keeps it (FusionPBX's `caller_destination`).
 
 The resolve endpoint is called with `{ "p_extension": "101", "p_domain_name": "example.com" }` and should return `[{ "user_uuid": "...", "domain_uuid": "..." }]`. Results are cached for 5 minutes.
 

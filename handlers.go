@@ -707,7 +707,7 @@ func enrichCallWithChannel(call, ch map[string]interface{}, bLeg bool) {
 	}
 }
 
-// GET /v1/calls
+// GET /v1/calls[?sip_call_id={Call-ID}]
 func (h *APIHandler) ListCalls(w http.ResponseWriter, r *http.Request) {
 	requestID := getRequestID(r)
 
@@ -794,7 +794,16 @@ func (h *APIHandler) ListCalls(w http.ResponseWriter, r *http.Request) {
 		logInfo(requestID, fmt.Sprintf("Retrieved filtered calls for contexts %v: %d calls", allowedContexts, len(filteredCalls)))
 	}
 
-	// Step 5: Enrich each surviving call with channel-only fields for the A-leg
+	// Step 5: Keep only the call asked for by its SIP Call-ID
+	if sipCallID := r.URL.Query().Get("sip_call_id"); sipCallID != "" {
+		filteredCalls, err = h.callWithSIPCallID(filteredCalls, sipCallID)
+		if err != nil {
+			h.respondError(w, r, fmt.Sprintf("Failed to read the calls' SIP Call-IDs: %v", err), http.StatusBadGateway)
+			return
+		}
+	}
+
+	// Step 6: Enrich each surviving call with channel-only fields for the A-leg
 	// (uuid) and, when present, the B-leg (b_uuid). Missing channels are
 	// tolerated — enrichment is skipped for that leg.
 	for _, call := range filteredCalls {
@@ -810,7 +819,7 @@ func (h *APIHandler) ListCalls(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Step 6: Return the filtered calls
+	// Step 7: Return the filtered calls
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Request-ID", requestID)
 	w.WriteHeader(http.StatusOK)
@@ -819,6 +828,28 @@ func (h *APIHandler) ListCalls(w http.ResponseWriter, r *http.Request) {
 		"row_count": len(filteredCalls),
 		"rows":      filteredCalls,
 	})
+}
+
+// callWithSIPCallID finds the call one of whose legs is the SIP dialog `sipCallID`, and says which leg it is: the row
+// then carries it as `sip_call_id` or `b_sip_call_id`. FreeSWITCH lists no Call-ID, so each SIP leg is asked for its own.
+func (h *APIHandler) callWithSIPCallID(calls []map[string]interface{}, sipCallID string) ([]map[string]interface{}, error) {
+	for _, call := range calls {
+		for _, prefix := range []string{"", "b_"} {
+			leg, _ := call[prefix+"uuid"].(string)
+			if name, _ := call[prefix+"name"].(string); !strings.HasPrefix(name, "sofia/") {
+				continue
+			}
+			info, err := h.getCallContext(leg)
+			if err != nil {
+				return nil, err
+			}
+			if info.SIPCallID == sipCallID {
+				call[prefix+"sip_call_id"] = sipCallID
+				return []map[string]interface{}{call}, nil
+			}
+		}
+	}
+	return []map[string]interface{}{}, nil
 }
 
 // GET /v1/calls/{uuid}
@@ -1236,49 +1267,13 @@ func sanitizeCallerIDNumber(raw string) string {
 	return b.String()
 }
 
-// buildConferenceDialString builds the `conference … bgdial` participant dial string. The
-// loopback re-enters the call's own dialplan context, so internal/external routing and gateways
-// are handled exactly like a normal outbound call. Two vars are injected so the dialplan behaves
-// as if the originating extension placed the call:
-//   - toll_allow: the dialplan applies the SAME per-route toll gating a direct call would
-//     (SP-H2 toll-fraud parity).
-//   - outbound_caller_id_number: the originating extension's outbound DID, so the FusionPBX
-//     outbound route's `effective_caller_id_number=${outbound_caller_id_number}` presents a valid
-//     DID instead of the conference placeholder 0000000000 (which carriers 503).
-//
-// CRITICAL: both vars must reach the loopback leg that RUNS the dialplan, not just the leg that
-// returns to the conference. The dialstring `[vars]` apply to the originate (conference-facing)
-// leg, so we additionally set `loopback_export` — mod_loopback copies the listed vars onto the
-// dialplan leg. The alternate var delimiter (`^^:`) keeps comma-containing values (toll_allow,
-// the loopback_export list) intact. The caller-ID NAME is intentionally omitted: it can contain
-// spaces (which break the bgdial dialstring), and PSTN CNAM is resolved by the terminating
-// carrier from the number anyway.
-func buildConferenceDialString(tollAllow, cidNum, context, dest string) string {
-	var vars, exports []string
-	// tollAllow is already matched against tollAllowPattern (AddToConference).
-	if tollAllow != "" {
-		vars = append(vars, "toll_allow="+tollAllow)
-		exports = append(exports, "toll_allow")
-	}
-	if n := sanitizeCallerIDNumber(cidNum); n != "" {
-		vars = append(vars, "outbound_caller_id_number="+n)
-		exports = append(exports, "outbound_caller_id_number")
-	}
-	if len(vars) == 0 {
-		return fmt.Sprintf("loopback/%s/%s", dest, context)
-	}
-	// Prepend loopback_export so the vars propagate to the dialplan leg (A→B).
-	all := append([]string{"loopback_export=" + strings.Join(exports, ",")}, vars...)
-	return fmt.Sprintf("[^^:%s]loopback/%s/%s", strings.Join(all, ":"), dest, context)
-}
-
 // AddToConference turns the controlled call into (or extends) a server-mixed conference and
 // dials `destination` into it ("add people"). A bridge is strictly 2-party, so escalating a
 // 1:1 to 3+ needs a mixer — mod_conference. On the first add it moves the call AND its bridged
 // partner into a per-call ad-hoc room on the silent `softphone` conference profile; subsequent
-// adds reuse the room. The new participant is dialed via a loopback through the call's own
-// dialplan context (callInfo.AccountCode = the domain), so internal extensions and external
-// numbers route exactly as a normal outbound call (caller ID / gateways via the dialplan).
+// adds reuse the room, which ends once one leg is left in it (mintwo). The new participant is
+// dialed as if the extension called them (buildConferenceDialString, conferenceCallerID), on a leg
+// whose uuid the answer gives.
 //
 // Merge correctness (verified against FreeSWITCH source):
 //   - We do NOT use `uuid_transfer -both`: it resolves the partner from the SWITCH_BRIDGE_VARIABLE
@@ -1330,15 +1325,6 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		h.respondError(w, r, "Call has no resolvable domain context", http.StatusBadGateway)
 		return
 	}
-
-	// Outbound caller ID for the dialed party = the originating extension's outbound DID, read
-	// from the controlling leg (a registered extension carries it as a directory var). The
-	// loopback otherwise re-enters the dialplan WITHOUT it, so the FusionPBX outbound route's
-	// `effective_caller_id_number=${outbound_caller_id_number}` resolves empty and the call goes
-	// out as the conference placeholder 0000000000 — which carriers reject (503). Best-effort:
-	// empty just falls back to prior behavior. Read before the transfers (var persists, but the
-	// controlling leg is unambiguous here).
-	outboundCid := callInfo.OutboundCallerIDNumber
 
 	// Silent ad-hoc conference profile (FusionPBX DB profile "softphone": no enter/exit tones, no
 	// "you are the only person" announcement, no MOH, no comfort noise) so a merge is seamless.
@@ -1395,7 +1381,7 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 			if i > 0 {
 				h.waitForPark(leg)
 			}
-			if _, err := h.eslClient.SendCommand(fmt.Sprintf("api uuid_transfer %s conference:%s@%s inline", leg, room, conferenceProfile)); err != nil {
+			if _, err := h.eslClient.SendCommand(fmt.Sprintf("api uuid_transfer %s conference:%s@%s+flags{mintwo} inline", leg, room, conferenceProfile)); err != nil {
 				h.respondError(w, r, fmt.Sprintf("Failed to start conference: %v", err), h.getErrorStatusCode(err))
 				return
 			}
@@ -1412,16 +1398,14 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// SP-H2: forward the originating extension's toll_allow (so the dialplan gates the loopback
-	// dial like a normal outbound call) + its outbound caller-ID DID (so the carrier accepts it).
-	dialString := buildConferenceDialString(tollAllow, outboundCid, callInfo.AccountCode, dest)
-	if _, err := h.eslClient.SendCommand(fmt.Sprintf("api conference %s bgdial %s", room, dialString)); err != nil {
+	participant := newParticipantUUID()
+	dial := buildConferenceDialString(callInfo, room, participant, tollAllow, dest) + conferenceCallerID(callInfo)
+	if _, err := h.eslClient.SendCommand(fmt.Sprintf("api conference %s bgdial %s", room, dial)); err != nil {
 		h.respondError(w, r, fmt.Sprintf("Failed to add participant: %v", err), h.getErrorStatusCode(err))
 		return
 	}
 
-	// SP-M5: bgdial is non-blocking (returns a Job-UUID immediately), so success here means
-	// "queued", not "connected" — invalid/busy/no-answer surface later via conference events.
-	// The message reflects that honestly rather than claiming the party is in the call.
-	h.respondSuccess(w, r, fmt.Sprintf("Queued %s into conference %s", dest, room))
+	// bgdial returns before the dial does, so this says "queued": ListConferenceParticipants tells
+	// whether the participant rings, has joined or is gone.
+	h.respondJSON(w, r, ConferenceAddedResponse{Status: "success", Message: fmt.Sprintf("Queued %s into conference %s", dest, room), ParticipantUUID: participant})
 }

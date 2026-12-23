@@ -27,11 +27,17 @@ type CallContextInfo struct {
 	AccountCode string
 	Found       bool
 	// Channel variables AddToConference needs; "" when unset.
-	DomainName             string
-	ConferenceName         string
-	BridgeUUID             string
-	ChannelState           string
-	OutboundCallerIDNumber string
+	DomainName        string
+	ConferenceName    string
+	BridgeUUID        string
+	ChannelState      string
+	ConferenceAddedTo string
+	SIPCallID         string
+	// The extension's caller ID: inside (effective), and outside (outbound).
+	EffectiveCallerIDNumber string
+	EffectiveCallerIDName   string
+	OutboundCallerIDNumber  string
+	OutboundCallerIDName    string
 }
 
 // isUnrestrictedAccess checks if the request has unrestricted context access
@@ -96,14 +102,19 @@ func contextFromDump(callUUID string, dumpData map[string]any) *CallContextInfo 
 		return strings.TrimSpace(v)
 	}
 	return &CallContextInfo{
-		UUID:                   callUUID,
-		AccountCode:            callContext,
-		Found:                  true,
-		DomainName:             str("variable_domain_name"),
-		ConferenceName:         str("variable_conference_name"),
-		BridgeUUID:             str("variable_bridge_uuid"),
-		ChannelState:           str("Channel-State"),
-		OutboundCallerIDNumber: str("variable_outbound_caller_id_number"),
+		UUID:                    callUUID,
+		AccountCode:             callContext,
+		Found:                   true,
+		DomainName:              str("variable_domain_name"),
+		ConferenceName:          str("variable_conference_name"),
+		BridgeUUID:              str("variable_bridge_uuid"),
+		ChannelState:            str("Channel-State"),
+		ConferenceAddedTo:       str("variable_" + conferenceAddedTo),
+		SIPCallID:               str("variable_sip_call_id"),
+		EffectiveCallerIDNumber: str("variable_effective_caller_id_number"),
+		EffectiveCallerIDName:   str("variable_effective_caller_id_name"),
+		OutboundCallerIDNumber:  str("variable_outbound_caller_id_number"),
+		OutboundCallerIDName:    str("variable_outbound_caller_id_name"),
 	}
 }
 
