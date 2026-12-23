@@ -97,19 +97,10 @@ func newFakeDumps(domains map[string]string) *fakeDumps {
 	return d
 }
 
-// leave ends the bridge of a call moved away: its partner is parked a few dumps later.
-func (d *fakeDumps) leave(call string) {
+func (d *fakeDumps) parkAfter(call string, dumps int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if partner, ok := d.calls[call]["variable_bridge_uuid"].(string); ok && d.calls[partner]["Channel-State"] == "CS_EXCHANGE_MEDIA" {
-		d.parking[partner] = 3
-	}
-}
-
-func (d *fakeDumps) isLeft(call string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.parking[call] > 0
+	d.parking[call] = dumps
 }
 
 func (d *fakeDumps) get(call, key string) any {
@@ -196,15 +187,10 @@ func newAllowlistHandler() (*APIHandler, *recordingESL) {
 func newAllowlistHandlerWithDumps() (*APIHandler, *recordingESL, *fakeDumps) {
 	dumps := newFakeDumps(map[string]string{alCall: alDomain, alCall2: alDomain, alCallB: alOther})
 	esl := &recordingESL{}
-	// A conference transfer joins the leg to the room and, a moment later, parks the partner it leaves, as FreeSWITCH
-	// would; one sent to a partner whose bridge is still ending is lost to that park.
+	// A conference transfer joins the leg to the room, as FreeSWITCH would.
 	esl.reply = func(cmd string) (string, error) {
 		if f := strings.Fields(cmd); len(f) == 5 && f[1] == "uuid_transfer" && strings.HasPrefix(f[3], "conference:") {
-			if dumps.get(f[2], "Channel-State") == "CS_EXCHANGE_MEDIA" && dumps.isLeft(f[2]) {
-				return "+OK", nil
-			}
 			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone"))
-			dumps.leave(f[2])
 		}
 		return "+OK", nil
 	}
@@ -369,11 +355,21 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 }
 
 // The partner is moved only once its own bridge has ended and parked it: a
-// transfer sent before is lost, and it never joins.
+// transfer sent before that is lost, and the partner never joins.
 func TestConferencePartnerIsMovedOnceParked(t *testing.T) {
-	h, _, dumps := newAllowlistHandlerWithDumps()
+	h, esl, dumps := newAllowlistHandlerWithDumps()
 	dumps.set(alCall, "variable_bridge_uuid", alCall2)
 	dumps.set(alCall2, "Channel-State", "CS_EXCHANGE_MEDIA")
+	join := esl.reply
+	esl.reply = func(cmd string) (string, error) {
+		switch {
+		case strings.HasPrefix(cmd, "api uuid_transfer "+alCall+" "):
+			dumps.parkAfter(alCall2, 3)
+		case strings.HasPrefix(cmd, "api uuid_transfer "+alCall2+" ") && dumps.get(alCall2, "Channel-State") != "CS_PARK":
+			return "+OK", nil
+		}
+		return join(cmd)
+	}
 	if rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "1001"}); rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}

@@ -864,9 +864,9 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
 ### 11. Add to Conference
 Merge a call (and its bridged partner) into a server-mixed conference room and dial an additional
 participant into it ("add people"). On the first call this moves both legs of the bridge into a
-per-call room on the stock `default` conference profile in one `uuid_transfer -both`; subsequent
-calls reuse that room. (Bridging is 2-party; 3+ parties need a mixer — `mod_conference` — so this
-is the standard way to escalate a 1:1 to n-way.)
+per-call room, `sp-<uuid>`, on the `softphone` conference profile; subsequent calls reuse that
+room. (Bridging is 2-party; 3+ parties need a mixer — `mod_conference` — so this is the standard
+way to escalate a 1:1 to n-way.)
 
 ```bash
 POST /v1/calls/{uuid}/conference
@@ -903,11 +903,22 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
 ```
 
 **Notes**:
-- Uses the stock **`default`** conference profile — present in every FusionPBX/FreeSWITCH install,
-  so no special config is required. The endpoint still verifies the join (re-reads `conference_name`)
-  and returns `503` if the profile is somehow unavailable, rather than silently dropping the call.
-- Both legs are moved with a single `uuid_transfer <uuid> -both conference:<room>@default inline`,
-  so there's no interior state where one leg is moved and the other can be dropped.
+- Needs a conference profile named **`softphone`** in `conference.conf` (FusionPBX: Conference
+  Profiles). Leave out its sounds, so that nobody hears the merge:
+  ```xml
+  <profile name="softphone">
+    <param name="rate" value="8000"/>
+    <param name="interval" value="20"/>
+    <param name="energy-level" value="15"/>
+    <param name="moh-sound" value="silence"/>
+    <param name="comfort-noise" value="false"/>
+  </profile>
+  ```
+  The endpoint verifies the join (it reads `conference_name` until both legs have it) and returns
+  `503` when it doesn't complete, as it doesn't without the profile.
+- Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone inline`, after
+  `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once it
+  is parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
 - Participants are dialed via background `conference … bgdial`, so `200` means **queued** —
   routing/answer outcomes arrive asynchronously (e.g. via conference events), not in this response.
 
