@@ -215,7 +215,10 @@ func (h *APIHandler) roommates(ctx context.Context, room string) ([]roommate, er
 		}
 		// One that has just ended is about to leave.
 		if leg.Found {
-			phone, who := h.phoneOf(leg)
+			phone, who, err := h.phoneOf(leg)
+			if err != nil {
+				return nil, err
+			}
 			mates = append(mates, roommate{member, leg, phone, who})
 		}
 	}
@@ -413,15 +416,18 @@ const maxLoopbacks = 4
 
 // phoneOf is the leg of the phone that a member of a room is, or is behind its loopback, and who is on it, as the others
 // should know them. A loopback that leads to no phone, as to an announcement, is its own.
-func (h *APIHandler) phoneOf(leg *CallContextInfo) (*CallContextInfo, party) {
+func (h *APIHandler) phoneOf(leg *CallContextInfo) (*CallContextInfo, party, error) {
 	dialed := leg.KnownAs
 	for i := 0; i < maxLoopbacks && leg.OtherLoopbackLeg != ""; i++ {
 		other, err := h.getCallContext(leg.OtherLoopbackLeg)
 		if err != nil {
-			break
+			return nil, party{}, err
 		}
 		next, err := h.getCallContext(other.BridgeUUID)
-		if err != nil || !next.Found {
+		if err != nil {
+			return nil, party{}, err
+		}
+		if !next.Found {
 			break
 		}
 		if leg = next; dialed == "" {
@@ -434,7 +440,7 @@ func (h *APIHandler) phoneOf(leg *CallContextInfo) (*CallContextInfo, party) {
 	if dialed != "" && !leg.Inbound && leg.extension() == "" {
 		who = party{number: dialed}
 	}
-	return leg, who
+	return leg, who, nil
 }
 
 // display shows an extension's phone who it speaks with, and how many more there are. An outside party isn't told the names
@@ -502,11 +508,7 @@ func (h *APIHandler) passOn(w http.ResponseWriter, r *http.Request, call, leg *C
 		fmt.Sprintf("uuid_transfer %s %s XML %s", leg.UUID, req.Destination, target),
 		"uuid_kill " + call.UUID + " NORMAL_CLEARING",
 	} {
-		reply, err := h.eslClient.SendCommand("api " + cmd)
-		if err == nil && strings.HasPrefix(reply, "-ERR") {
-			err = fmt.Errorf("ESL error: %s", strings.TrimSpace(reply))
-		}
-		if err != nil {
+		if _, err := h.command(cmd); err != nil {
 			h.respondError(w, r, fmt.Sprintf("Failed to transfer call: %v", err), h.getErrorStatusCode(err))
 			return
 		}
@@ -625,7 +627,11 @@ func (h *APIHandler) endAlone(room string, since time.Time) {
 		return
 	}
 	delete(h.aloneSince, room)
-	if members, err := h.conferenceMembers(context.Background(), room); err == nil && len(members) == 1 && len(h.awaited(room)) == 0 {
+	members, err := h.conferenceMembers(context.Background(), room)
+	if err != nil && !errors.Is(err, errConferenceEnded) {
+		log.Printf("[Conference] Failed to read who is in %s: %v", room, err)
+	}
+	if len(members) == 1 && len(h.awaited(room)) == 0 {
 		h.attend("uuid_kill %s NORMAL_CLEARING", members[0].UUID)
 	}
 }
@@ -652,6 +658,7 @@ func (h *APIHandler) awaited(room string) (legs []*CallContextInfo) {
 		}
 		var leg *CallContextInfo
 		if leg, err = h.getCallContext(id); err != nil {
+			log.Printf("[Conference] Whether %s still joins %s is unknown: %v", id, room, err)
 			leg = &CallContextInfo{UUID: id, Found: true}
 		}
 		hasJoined := leg.ConferenceName == room
@@ -677,7 +684,9 @@ func (h *APIHandler) attendConferences() {
 		Name string `json:"conference_name"`
 	}
 	// Without any, FreeSWITCH answers in words.
-	_ = json.Unmarshal([]byte(reply), &listed)
+	if err := json.Unmarshal([]byte(reply), &listed); err != nil && !strings.Contains(reply, "No active conferences") {
+		log.Printf("[Conference] Unreadable list of the conferences: %v", err)
+	}
 	h.attending.Lock()
 	rooms := slices.Collect(maps.Keys(h.expected))
 	h.attending.Unlock()
@@ -713,7 +722,7 @@ func (h *APIHandler) holdMusic(leg *CallContextInfo) string {
 
 // attend asks FreeSWITCH for something nobody waits to hear the outcome of.
 func (h *APIHandler) attend(format string, args ...any) {
-	if _, err := h.eslClient.SendCommand("api " + fmt.Sprintf(format, args...)); err != nil {
+	if _, err := h.command(fmt.Sprintf(format, args...)); err != nil {
 		log.Printf("[Conference] %v", err)
 	}
 }

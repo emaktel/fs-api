@@ -39,7 +39,7 @@ var (
 	agentLocalPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	// A file name under a tenant's recordings folder.
 	recordingPathPattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*\.(?:wav|mp3)$`)
-	// fs-api's own ad-hoc conference rooms: sp-<call uuid>.
+	// fs-api's own ad-hoc conference rooms (newConferenceRoom).
 	conferenceRoomPattern = regexp.MustCompile(`^sp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	// A file or stream as one argument of a command.
 	holdMusicPattern   = regexp.MustCompile(`^[^\s'\\]{1,255}$`)

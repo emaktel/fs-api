@@ -736,12 +736,10 @@ func (es *EventSubscriber) handleExtensionRing(event *eslgo.Event, callUUID, dom
 		Timestamp:         time.Now().Unix(),
 	}
 
-	go func() {
-		data.CalledNumber = es.calledNumber(alegUUID)
-		for _, t := range tenants {
-			go es.broadcastRing(t, data)
-		}
-	}()
+	data.CalledNumber = es.calledNumber(alegUUID)
+	for _, t := range tenants {
+		go es.broadcastRing(t, data)
+	}
 }
 
 // calledNumberTimeout is the longest a ring waits to say what was dialed.

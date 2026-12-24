@@ -92,6 +92,15 @@ func (h *APIHandler) respondError(w http.ResponseWriter, r *http.Request, messag
 	})
 }
 
+// command runs an api command that FreeSWITCH may refuse: its "-ERR ..." reply is an error.
+func (h *APIHandler) command(cmd string) (string, error) {
+	reply, err := h.eslClient.SendCommand("api " + cmd)
+	if refusal := strings.TrimSpace(reply); err == nil && strings.HasPrefix(refusal, "-ERR") {
+		err = fmt.Errorf("ESL error: %s", refusal)
+	}
+	return reply, err
+}
+
 // Helper to determine appropriate HTTP status code based on error
 func (h *APIHandler) getErrorStatusCode(err error) int {
 	if err == nil {

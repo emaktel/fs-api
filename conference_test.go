@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,6 +217,31 @@ func TestAParticipantAddsToTheSameConference(t *testing.T) {
 	}
 	if rec := serve(h, "DELETE", "/v1/calls/"+cfMia+"/conference/"+cfMiaA, alDomain, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+// unreadable is a FreeSWITCH that doesn't answer for one leg.
+type unreadable struct {
+	channelDumper
+	leg string
+}
+
+func (d unreadable) ChannelDump(ctx context.Context, callUUID string) (map[string]any, error) {
+	if callUUID == d.leg {
+		return nil, errors.New("i/o timeout")
+	}
+	return d.channelDumper.ChannelDump(ctx, callUUID)
+}
+
+// A participant whose phone can't be read isn't taken for someone in no conference, who would be moved to a new one.
+func TestNobodyIsAddedToAConferenceThatCantBeRead(t *testing.T) {
+	h, esl, dumps := roomOf(cfAna, cfMiaA)
+	dumps.set(cfMia, "variable_conference_participant_of", cfRoom)
+	dumps.set(cfMia, "variable_accountcode", alDomain)
+	h.channelDumps = unreadable{h.channelDumps, cfMiaB}
+	rec := serve(h, "POST", "/v1/calls/"+cfMia+"/conference", alDomain, map[string]any{"destination": "204"})
+	if got := asked(esl); rec.Code < 500 || got != "" {
+		t.Fatalf("%d, commands %s", rec.Code, got)
 	}
 }
 

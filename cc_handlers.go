@@ -97,16 +97,8 @@ func (h *APIHandler) respondJSON(w http.ResponseWriter, r *http.Request, data in
 	json.NewEncoder(w).Encode(data)
 }
 
-// sendCCCommand sends a callcenter_config command via ESL and returns the
-// response. mod_callcenter reports a refused change as an "-ERR ..." reply
-// body, which is returned as an ESL error rather than as success.
 func (h *APIHandler) sendCCCommand(args string) (string, error) {
-	cmd := fmt.Sprintf("api callcenter_config %s", args)
-	response, err := h.eslClient.SendCommand(cmd)
-	if err == nil && strings.HasPrefix(strings.TrimSpace(response), "-ERR") {
-		return response, fmt.Errorf("ESL error: %s", strings.TrimSpace(response))
-	}
-	return response, err
+	return h.command("callcenter_config " + args)
 }
 
 // --- Queue handlers ---
