@@ -224,7 +224,7 @@ func (h *APIHandler) TransferCall(w http.ResponseWriter, r *http.Request) {
 			h.respondError(w, r, fmt.Sprintf("Failed to read the call's conference: %v", err), h.getErrorStatusCode(err))
 			return
 		case len(peers) == 1:
-			h.passOn(w, r, callInfo, peers[0], req)
+			h.passOn(w, r, callInfo, peers[0].phone, req)
 			return
 		case len(peers) > 1 && member:
 			h.respondError(w, r, "Several people are in the call's conference: only the last one left with it can be transferred", http.StatusConflict)
@@ -1350,22 +1350,20 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If the call is already in a conference, reuse that room; otherwise move the live bridge
-	// into a new per-call room. An error here is NOT "not conferenced" — fail fast (SP-L12).
-	room := "sp-" + callUUID
-	// Only fs-api's own ad-hoc rooms (sp-<call uuid>) are reused: another
+	// into a new room. An error here is NOT "not conferenced" — fail fast (SP-L12).
+	// Only fs-api's own ad-hoc rooms (sp-<uuid>) are reused: another
 	// conference the call joined may be another tenant's room.
 	if callInfo.ConferenceName != "" && !conferenceRoomPattern.MatchString(callInfo.ConferenceName) {
 		h.respondError(w, r, "Call is in a conference fs-api didn't start; participants can't be added to it here", http.StatusConflict)
 		return
 	}
-	members, err := h.membersWith(r.Context(), callInfo)
+	room, _, err := h.roomWith(r.Context(), callInfo)
 	if err != nil {
 		h.respondError(w, r, fmt.Sprintf("Failed to read the call's conference: %v", err), h.getErrorStatusCode(err))
 		return
 	}
-	if members != nil {
-		room = callInfo.ConferenceName
-	} else {
+	if room == "" {
+		room = newConferenceRoom()
 		// Resolve the bridge partner explicitly (see the -both caveat in the doc comment). An
 		// empty partner is valid — a single, unbridged leg — not an error.
 		partner := callInfo.BridgeUUID

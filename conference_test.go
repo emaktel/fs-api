@@ -20,6 +20,14 @@ const (
 	cfRoute = "/v1/calls/" + alCall + "/conference"
 )
 
+// withRoom has the next conference take place in that room.
+func withRoom(t *testing.T, room string) {
+	t.Helper()
+	was := newConferenceRoom
+	newConferenceRoom = func() string { return room }
+	t.Cleanup(func() { newConferenceRoom = was })
+}
+
 func withParticipantUUID(t *testing.T, id string) {
 	t.Helper()
 	was := newParticipantUUID
@@ -128,17 +136,38 @@ func TestConferenceParticipants(t *testing.T) {
 	const ask = cfRoute + "?participant=" + cfLeg + "&participant=" + cfLeg2
 	h, esl, dumps := newAllowlistHandlerWithDumps()
 	inConference(esl, dumps, alCall, alCall2, cfLeg)
+	dumps.add(cfLeg, conferenceAddedTo, cfRoom)
 	dumps.add(cfLeg2, conferenceAddedTo, cfRoom)
 	rec := serve(h, "GET", ask, alDomain, nil)
 	if got := participants(t, rec.Body.Bytes()); rec.Code != http.StatusOK || got != "01 joined, 02 joined, c1 joined, c2 ringing" {
 		t.Fatalf("%d %s", rec.Code, got)
 	}
 
-	// Joined between the list and the reading of its leg.
+	// Joined between the list and the reading of its leg; then left: it keeps the room's name.
 	dumps.set(cfLeg2, "variable_conference_name", cfRoom)
-	if got := participants(t, serve(h, "GET", ask, alDomain, nil).Body.Bytes()); got != "01 joined, 02 joined, c1 joined, c2 joined" {
-		t.Fatal(got)
+	for last, want := range map[string]string{cfLeg2: "c2 joined", alCall2: "c2 ended"} {
+		lists := 0
+		esl.reply = func(string) (string, error) {
+			if lists++; lists > 1 {
+				return dumps.listed(cfRoom, alCall, last), nil
+			}
+			return dumps.listed(cfRoom, alCall, alCall2, cfLeg), nil
+		}
+		if got := participants(t, serve(h, "GET", ask, alDomain, nil).Body.Bytes()); got != "01 joined, 02 joined, c1 joined, "+want {
+			t.Fatal(got)
+		}
 	}
+	lists := 0
+	esl.reply = func(string) (string, error) {
+		if lists++; lists > 1 {
+			return "", errors.New("i/o timeout")
+		}
+		return dumps.listed(cfRoom, alCall, alCall2, cfLeg), nil
+	}
+	if rec := serve(h, "GET", ask, alDomain, nil); rec.Code < 500 {
+		t.Fatalf("though it isn't known: %d %s", rec.Code, rec.Body)
+	}
+	inConference(esl, dumps, alCall, alCall2, cfLeg)
 
 	// Gone, and a leg of another room: neither is a participant, and they aren't told apart.
 	dumps.remove(cfLeg2)
@@ -147,18 +176,46 @@ func TestConferenceParticipants(t *testing.T) {
 	}
 }
 
+// Whoever is on it can ask, a participant from the phone behind their loopback too.
 func TestConferenceParticipantsAreNamed(t *testing.T) {
-	h, _, _ := roomOf(cfAna, cfLeo, cfMiaA, cfOut, cfFwd, cfFwdA, cfFarA)
-	var got ConferenceParticipantsResponse
-	if err := json.Unmarshal(serve(h, "GET", cfRoute, alDomain, nil).Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
+	h, _, dumps := roomOf(cfAna, cfLeo, cfMiaA, cfOut, cfFwd, cfFwdA, cfFarA)
+	dumps.set(cfMia, "variable_conference_participant_of", cfRoom)
+	for call, want := range map[string]string{
+		cfAna: "*201 Ana Roy, 202 Leo O'Neil, 203 Mia, +15145550142 SMITH J, 205 , 206 , 207 ",
+		cfMia: "201 Ana Roy, 202 Leo O'Neil, *203 Mia, +15145550142 SMITH J, 205 , 206 , 207 ",
+	} {
+		var got ConferenceParticipantsResponse
+		if err := json.Unmarshal(serve(h, "GET", "/v1/calls/"+call+"/conference", alDomain, nil).Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var who []string
+		for _, p := range got.Participants {
+			self := ""
+			if p.UUID == call {
+				self = "*"
+			}
+			who = append(who, self+p.Number+" "+p.Name)
+		}
+		if strings.Join(who, ", ") != want {
+			t.Errorf("%q", who)
+		}
 	}
-	var who []string
-	for _, p := range got.Participants {
-		who = append(who, p.Number+" "+p.Name)
+}
+
+// Someone who was added adds someone else: they join the same room, and nobody is moved. Nor can they take themselves out.
+func TestAParticipantAddsToTheSameConference(t *testing.T) {
+	h, esl, dumps := roomOf(cfAna, cfMiaA)
+	dumps.set(cfMia, "variable_conference_participant_of", cfRoom)
+	dumps.set(cfMia, "variable_bridge_uuid", cfMiaB)
+	dumps.set(cfMia, "variable_accountcode", alDomain)
+	if rec := serve(h, "POST", "/v1/calls/"+cfMia+"/conference", alDomain, map[string]any{"destination": "204"}); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if want := "201 Ana Roy, 202 Leo O'Neil, 203 Mia, +15145550142 SMITH J, 205 , 206 , 207 "; strings.Join(who, ", ") != want {
-		t.Fatalf("%q", who)
+	if got := asked(esl); strings.Contains(got, "uuid_transfer") || !strings.Contains(got, "&conference("+cfRoom+"@softphone) undef undef Mia 203") {
+		t.Fatalf("commands %s", got)
+	}
+	if rec := serve(h, "DELETE", "/v1/calls/"+cfMia+"/conference/"+cfMiaA, alDomain, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -197,6 +254,7 @@ func TestRemoveConferenceParticipant(t *testing.T) {
 		status                       int
 	}{
 		"one who has joined":         {"variable_conference_name", cfRoom, cfLeg, http.StatusOK},
+		"one who has left":           {"variable_conference_name", cfRoom, cfLeg2, http.StatusNotFound},
 		"one who still rings":        {"variable_" + conferenceAddedTo, cfRoom, cfLeg, http.StatusOK},
 		"a leg of another room":      {"variable_conference_name", "sp-" + alCallB, cfLeg, http.StatusNotFound},
 		"a call in no conference":    {"variable_x", "", cfLeg, http.StatusNotFound},
@@ -206,8 +264,15 @@ func TestRemoveConferenceParticipant(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, esl, dumps := newAllowlistHandlerWithDumps()
-			inConference(esl, dumps, alCall, cfLeg)
+			members := []string{alCall}
+			if name == "one who has joined" {
+				members = append(members, cfLeg)
+			}
+			inConference(esl, dumps, members...)
 			dumps.add(cfLeg, strings.TrimPrefix(tc.variable, "variable_"), tc.value)
+			if name == "one who has left" {
+				dumps.add(cfLeg2, strings.TrimPrefix(tc.variable, "variable_"), tc.value)
+			}
 			rec := serve(h, "DELETE", cfRoute+"/"+tc.participant, alDomain, nil)
 			var want []string
 			if tc.status == http.StatusOK {
@@ -331,8 +396,9 @@ func TestConferenceIsAttendedTo(t *testing.T) {
 			stop + "1", "uuid_display " + cfAna + ` Leo\sO\\\'Neil|202`, stop + "2", play + "2", "uuid_display " + cfLeo + ` Ana\sRoy|201`}},
 		"one of two holds, on the phone behind a loopback": {[]string{cfLeo, cfMiaA}, func(_ *recordingESL, dumps *fakeDumps) { dumps.set(cfMia, "Channel-Call-State", "HELD") }, []string{leo, mia,
 			stop + "1", play + "1", "uuid_display " + cfLeo + " Mia|203", stop + "2", "uuid_display " + cfMia + ` Leo\sO\\\'Neil|202`}},
-		"one of three holds": {[]string{cfAna, cfLeo, cfMiaA}, func(_ *recordingESL, dumps *fakeDumps) { dumps.set(cfMia, "Channel-Call-State", "HELD") },
-			[]string{ana, leo, mia, stop + "1", stop + "2", stop + "3"}},
+		"one of three holds": {[]string{cfMiaA, cfLeo, cfAna}, func(_ *recordingESL, dumps *fakeDumps) { dumps.set(cfMia, "Channel-Call-State", "HELD") },
+			[]string{mia, leo, ana, stop + "1", "uuid_display " + cfMia + ` Ana\sRoy\s+1|201`, stop + "2", "uuid_display " + cfLeo + ` Ana\sRoy\s+1|201`,
+				stop + "3", "uuid_display " + cfAna + ` Leo\sO\\\'Neil\s+1|202`}},
 		"one is left, for now": {[]string{cfAna}, nil, nil},
 		"one leaves meanwhile": {[]string{cfAna, cfLeo}, func(_ *recordingESL, dumps *fakeDumps) { dumps.remove(cfAna) }, nil},
 		"it has ended": {nil, func(esl *recordingESL, _ *fakeDumps) {
@@ -628,6 +694,7 @@ func TestConferenceIsNewOnceTheOldOneIsLeft(t *testing.T) {
 	h, esl, dumps := roomOf(cfAna, cfMiaA)
 	dumps.set(cfLeo, "variable_conference_name", cfRoom)
 	const leosRoom = "sp-" + cfLeo
+	withRoom(t, leosRoom)
 	room := esl.reply
 	esl.reply = func(cmd string) (string, error) {
 		if cmd == "api conference "+leosRoom+" json_list" {
@@ -640,6 +707,14 @@ func TestConferenceIsNewOnceTheOldOneIsLeft(t *testing.T) {
 	}
 	if got := asked(esl); !strings.Contains(got, "uuid_transfer "+cfLeo+" conference:"+leosRoom+"@") || !strings.Contains(got, "&conference("+leosRoom+"@") {
 		t.Fatalf("commands %s", got)
+	}
+}
+
+// Nor is a room named after a call: the next one of a call that has left its first must not be that one, where the others are.
+func TestEveryConferenceIsARoomOfItsOwn(t *testing.T) {
+	first, second := newConferenceRoom(), newConferenceRoom()
+	if first == second || !conferenceRoomPattern.MatchString(first) {
+		t.Fatalf("%s, %s", first, second)
 	}
 }
 

@@ -936,9 +936,10 @@ curl "http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcdef/confe
   ]
 }
 ```
-Every leg that has joined is listed, with who is on it: an extension, or an outside number. An extension that is forwarded to
-an outside phone is listed as the extension. A leg that hasn't is only known by its uuid, so ask about it with
-`participant` (repeatable, 20 at most): `ringing`, or `ended` once it declined, didn't answer or left.
+Anyone on the call can ask, a participant too. Every leg that has joined is listed, with who is on it: an extension, or an
+outside number. The call that asks is listed by its own uuid. An extension that is forwarded to an outside phone is listed as
+the extension. A leg that hasn't joined is only known by its uuid, so ask about it with `participant` (repeatable, 20 at
+most): `ringing`, or `ended` once it declined, didn't answer or left.
 A call that isn't in a conference fs-api started, or no longer, answers `409`.
 
 **Removing someone**, whether they have joined or still ring:
@@ -949,8 +950,10 @@ curl -X DELETE http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abc
 
 **While it lasts**, a conference is as good as a plain call for whoever is on it. fs-api sees to it as people join, leave,
 hold and resume:
-- Once two people are left, each extension's phone shows who the other is (`uuid_display`), and one hears the hold music of
-  the other. Either can transfer the other, with `leg` `bleg`.
+- Each extension's phone shows who the other is (`uuid_display`); of several, whoever has been there longest and how many more
+  there are (`Ana Roy +2`). That changes each time someone joins or leaves, which a client can take as its cue to ask who is
+  there.
+- Once two people are left, one hears the hold music of the other, and either can transfer the other, with `leg` `bleg`.
 - Someone who holds a call of three doesn't have the others hear their hold music.
 - Whoever completes an attended transfer from their phone puts its target in their place in the conference
   (`inline_destination`).

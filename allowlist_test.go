@@ -376,6 +376,7 @@ func TestConferenceSoftphoneRequest(t *testing.T) {
 // The first conference add moves the call and its bridged partner (read from
 // the call's own dump, and of the same tenant) into a new room, then dials.
 func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
+	withRoom(t, cfRoom)
 	h, esl, dumps := newAllowlistHandlerWithDumps()
 	dumps.set(alCall, "variable_bridge_uuid", alCall2)
 	withParticipantUUID(t, cfLeg)
@@ -400,6 +401,7 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 
 // Neither whoever is still being moved into the room nor whoever is dialed for it makes the first one there alone.
 func TestConferenceExpectsWhoeverIsOnTheirWay(t *testing.T) {
+	withRoom(t, cfRoom)
 	h, esl, dumps := newAllowlistHandlerWithDumps()
 	dumps.set(alCall, "variable_bridge_uuid", alCall2)
 	withParticipantUUID(t, cfLeg)
@@ -444,6 +446,7 @@ func TestConferencePartnerIsKnownByWhatWasDialed(t *testing.T) {
 // The partner is moved only once its own bridge has ended and parked it: a
 // transfer sent before that is lost, and the partner never joins.
 func TestConferencePartnerIsMovedOnceParked(t *testing.T) {
+	withRoom(t, cfRoom)
 	h, esl, dumps := newAllowlistHandlerWithDumps()
 	dumps.set(alCall, "variable_bridge_uuid", alCall2)
 	dumps.set(alCall2, "Channel-State", "CS_EXCHANGE_MEDIA")

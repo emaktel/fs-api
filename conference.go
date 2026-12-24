@@ -50,6 +50,10 @@ var errConferenceEnded = errors.New("the conference has ended")
 // newParticipantUUID chooses the uuid of a dialed participant's leg, so that it is known before the leg exists.
 var newParticipantUUID = func() string { return uuid.New().String() }
 
+// newConferenceRoom names a new room. It isn't after a call: one that has left its room may be on another, while the room
+// goes on without it.
+var newConferenceRoom = func() string { return "sp-" + uuid.New().String() }
+
 // ConferenceAddedResponse answers POST /v1/calls/{uuid}/conference.
 type ConferenceAddedResponse struct {
 	Status  string `json:"status"`
@@ -185,43 +189,82 @@ func sanitizeCallerIDName(raw string) string {
 	return strings.TrimSpace(string(kept))
 }
 
-// callConference is the fs-api room the call is in, with its members, or an answered refusal.
-func (h *APIHandler) callConference(w http.ResponseWriter, r *http.Request, callUUID string) (string, []conferenceMember, bool) {
+// roommate is a member of a room, with the phone it leads to and who is on it (phoneOf).
+type roommate struct {
+	conferenceMember
+	leg, phone *CallContextInfo
+	who        party
+}
+
+// isOf is whether the member is the call: that very leg, or the one the call's phone is behind.
+func (mate roommate) isOf(call *CallContextInfo) bool {
+	return mate.UUID == call.UUID || mate.phone.UUID == call.UUID
+}
+
+// roommates reads who is in the room, whoever came last first.
+func (h *APIHandler) roommates(ctx context.Context, room string) ([]roommate, error) {
+	members, err := h.conferenceMembers(ctx, room)
+	if err != nil {
+		return nil, err
+	}
+	var mates []roommate
+	for _, member := range members {
+		leg, err := h.getCallContext(member.UUID)
+		if err != nil {
+			return nil, err
+		}
+		// One that has just ended is about to leave.
+		if leg.Found {
+			phone, who := h.phoneOf(leg)
+			mates = append(mates, roommate{member, leg, phone, who})
+		}
+	}
+	return mates, nil
+}
+
+// isOnItsWayTo is whether the leg was dialed for the room and hasn't joined it yet. One that has left it keeps its name.
+func (leg *CallContextInfo) isOnItsWayTo(room string) bool {
+	return leg.Found && leg.ConferenceAddedTo == room && leg.ConferenceName == ""
+}
+
+// roomWith is the fs-api room the call is in, and who is there; "" when it is in none. The variables that name a room
+// don't tell: they stay on a leg that has left it.
+func (h *APIHandler) roomWith(ctx context.Context, call *CallContextInfo) (string, []roommate, error) {
+	for _, room := range []string{call.ConferenceName, call.ConferenceParticipantOf} {
+		if !conferenceRoomPattern.MatchString(room) {
+			continue
+		}
+		mates, err := h.roommates(ctx, room)
+		if err != nil && !errors.Is(err, errConferenceEnded) {
+			return "", nil, err
+		}
+		if slices.ContainsFunc(mates, func(mate roommate) bool { return mate.isOf(call) }) {
+			return room, mates, nil
+		}
+	}
+	return "", nil, nil
+}
+
+// callConference is the call and the fs-api room it is in, with who is there, or an answered refusal.
+func (h *APIHandler) callConference(w http.ResponseWriter, r *http.Request, callUUID string) (*CallContextInfo, string, []roommate, bool) {
 	if err := validateUUID(callUUID); err != nil {
 		h.respondError(w, r, err.Error(), http.StatusBadRequest)
-		return "", nil, false
+		return nil, "", nil, false
 	}
 	call, ok := h.validateCallContext(w, r, callUUID)
 	if !ok {
-		return "", nil, false
+		return nil, "", nil, false
 	}
-	if !conferenceRoomPattern.MatchString(call.ConferenceName) {
-		h.respondError(w, r, "Call is not in a conference started by fs-api", http.StatusConflict)
-		return "", nil, false
-	}
-	members, err := h.membersWith(r.Context(), call)
+	room, mates, err := h.roomWith(r.Context(), call)
 	if err != nil {
-		h.respondError(w, r, fmt.Sprintf("Failed to list the conference: %v", err), h.getErrorStatusCode(err))
-		return "", nil, false
+		h.respondError(w, r, fmt.Sprintf("Failed to read the conference: %v", err), h.getErrorStatusCode(err))
+		return nil, "", nil, false
 	}
-	if members == nil {
-		h.respondError(w, r, "Call's conference has ended", http.StatusConflict)
-		return "", nil, false
+	if room == "" {
+		h.respondError(w, r, "Call is not in a conference started by fs-api", http.StatusConflict)
+		return nil, "", nil, false
 	}
-	return call.ConferenceName, members, true
-}
-
-// membersWith lists the legs of the fs-api room the call is in; nil when it is in none. conference_name alone doesn't tell: a
-// leg keeps it when it leaves the room.
-func (h *APIHandler) membersWith(ctx context.Context, call *CallContextInfo) ([]conferenceMember, error) {
-	if !conferenceRoomPattern.MatchString(call.ConferenceName) {
-		return nil, nil
-	}
-	members, err := h.conferenceMembers(ctx, call.ConferenceName)
-	if errors.Is(err, errConferenceEnded) || (err == nil && !isMember(members, call.UUID)) {
-		return nil, nil
-	}
-	return members, err
+	return call, room, mates, true
 }
 
 // conferenceMember is a leg in a room; ID is its number there.
@@ -259,11 +302,11 @@ func (h *APIHandler) conferenceMembers(ctx context.Context, room string) ([]conf
 	return slices.DeleteFunc(rooms[0].Members, func(member conferenceMember) bool { return member.UUID == "" }), nil
 }
 
-// ListConferenceParticipants says who is in the call's conference: every leg that has joined, then each `participant`
-// asked about that hasn't, still ringing or ended (declined, unanswered, or gone since).
+// ListConferenceParticipants says who is in the call's conference: every leg that has joined (the call that asks by its own
+// uuid), then each `participant` asked about that hasn't, still ringing or ended (declined, unanswered, or gone since).
 // GET /v1/calls/{uuid}/conference?participant={uuid}
 func (h *APIHandler) ListConferenceParticipants(w http.ResponseWriter, r *http.Request) {
-	room, members, ok := h.callConference(w, r, mux.Vars(r)["uuid"])
+	call, room, mates, ok := h.callConference(w, r, mux.Vars(r)["uuid"])
 	if !ok {
 		return
 	}
@@ -285,37 +328,37 @@ func (h *APIHandler) ListConferenceParticipants(w http.ResponseWriter, r *http.R
 		listed[id] = true
 		participants = append(participants, ConferenceParticipant{UUID: id, State: state})
 	}
-	legOf := func(id string) (*CallContextInfo, bool) {
-		leg, err := h.getCallContext(id)
-		if err != nil {
-			h.respondError(w, r, fmt.Sprintf("Failed to read a participant's state: %v", err), http.StatusBadGateway)
+	for _, mate := range mates {
+		listed[mate.UUID] = true
+		id := mate.UUID
+		if mate.isOf(call) {
+			id = call.UUID
 		}
-		return leg, err == nil
-	}
-	for _, member := range members {
-		leg, ok := legOf(member.UUID)
-		if !ok {
-			return
-		}
-		_, who := h.phoneOf(leg)
-		listed[member.UUID] = true
-		participants = append(participants, ConferenceParticipant{UUID: member.UUID, State: participantJoined, Number: who.number, Name: sanitizeCallerIDName(who.name)})
+		participants = append(participants, ConferenceParticipant{UUID: id, State: participantJoined, Number: mate.who.number, Name: sanitizeCallerIDName(mate.who.name)})
 	}
 	for _, id := range asked {
 		if listed[id] {
 			continue
 		}
-		leg, ok := legOf(id)
-		if !ok {
+		leg, err := h.getCallContext(id)
+		if err != nil {
+			h.respondError(w, r, fmt.Sprintf("Failed to read a participant's state: %v", err), http.StatusBadGateway)
 			return
 		}
-		switch {
-		case leg.ConferenceName == room:
-			add(id, participantJoined)
-		case leg.Found && leg.ConferenceAddedTo == room && leg.ConferenceName == "":
+		if leg.isOnItsWayTo(room) {
 			add(id, participantRinging)
-		default:
-			// Another call's leg is no participant either, and is not told apart.
+			continue
+		}
+		// It has joined since the room was listed, or has left it. Another call's leg is no participant either, and is not
+		// told apart.
+		members, err := h.conferenceMembers(r.Context(), room)
+		if err != nil && !errors.Is(err, errConferenceEnded) {
+			h.respondError(w, r, fmt.Sprintf("Failed to read the conference: %v", err), h.getErrorStatusCode(err))
+			return
+		}
+		if isMember(members, id) {
+			add(id, participantJoined)
+		} else {
 			add(id, participantEnded)
 		}
 	}
@@ -330,12 +373,13 @@ func (h *APIHandler) RemoveConferenceParticipant(w http.ResponseWriter, r *http.
 		h.respondError(w, r, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if participant == callUUID {
-		h.respondError(w, r, "A call can't be removed from its own conference; hang it up", http.StatusBadRequest)
+	call, room, mates, ok := h.callConference(w, r, callUUID)
+	if !ok {
 		return
 	}
-	room, _, ok := h.callConference(w, r, callUUID)
-	if !ok {
+	at := slices.IndexFunc(mates, func(mate roommate) bool { return mate.UUID == participant })
+	if participant == call.UUID || (at >= 0 && mates[at].isOf(call)) {
+		h.respondError(w, r, "A call can't be removed from its own conference; hang it up", http.StatusBadRequest)
 		return
 	}
 	leg, err := h.getCallContext(participant)
@@ -343,7 +387,7 @@ func (h *APIHandler) RemoveConferenceParticipant(w http.ResponseWriter, r *http.
 		h.respondError(w, r, fmt.Sprintf("Failed to read the participant's state: %v", err), http.StatusBadGateway)
 		return
 	}
-	if !leg.Found || (leg.ConferenceName != room && leg.ConferenceAddedTo != room) {
+	if !leg.Found || (at < 0 && !leg.isOnItsWayTo(room)) {
 		h.respondError(w, r, fmt.Sprintf("Participant %s is not in this call's conference", participant), http.StatusNotFound)
 		return
 	}
@@ -393,14 +437,18 @@ func (h *APIHandler) phoneOf(leg *CallContextInfo) (*CallContextInfo, party) {
 	return leg, who
 }
 
-// display shows an extension's phone who it speaks with. An outside party isn't told the names of this side's extensions.
-func (h *APIHandler) display(leg *CallContextInfo, who party) {
+// display shows an extension's phone who it speaks with, and how many more there are. An outside party isn't told the names
+// of this side's extensions.
+func (h *APIHandler) display(leg *CallContextInfo, who party, more int) {
 	if leg.extension() == "" || !dialTargetPattern.MatchString(who.number) {
 		return
 	}
 	name := sanitizeCallerIDName(who.name)
 	if name == "" {
 		name = who.number
+	}
+	if more > 0 {
+		name += fmt.Sprintf(" +%d", more)
 	}
 	// Split on the space, then on the bar: unescaped twice.
 	name = fsEscape(fsEscape(name, `\'`, false), `\'`, true)
@@ -415,32 +463,18 @@ func conferenceDestination(room string) string {
 // plainBridge undoes, on a leg that leaves the room, what AddToConference set on it.
 const plainBridge = "park_after_bridge=false;park_timeout=;hangup_after_bridge=true;inline_destination="
 
-// conferencePeers are the phones the call shares a conference with, nil when it is in none. The call is a member itself, or
-// the phone behind a participant's loopback.
-func (h *APIHandler) conferencePeers(ctx context.Context, call *CallContextInfo) (peers []*CallContextInfo, member bool, err error) {
-	members, err := h.membersWith(ctx, call)
-	member = members != nil
-	if room := call.ConferenceParticipantOf; err == nil && !member && conferenceRoomPattern.MatchString(room) {
-		if members, err = h.conferenceMembers(ctx, room); errors.Is(err, errConferenceEnded) {
-			return nil, false, nil
+// conferencePeers are the others in the call's conference, none when it is in none; `member` is whether the call is a member
+// itself, or the phone behind one.
+func (h *APIHandler) conferencePeers(ctx context.Context, call *CallContextInfo) (peers []roommate, member bool, err error) {
+	_, mates, err := h.roomWith(ctx, call)
+	for _, mate := range mates {
+		if mate.isOf(call) {
+			member = mate.UUID == call.UUID
+		} else {
+			peers = append(peers, mate)
 		}
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	for _, other := range members {
-		leg, err := h.getCallContext(other.UUID)
-		if err != nil {
-			return nil, false, err
-		}
-		if end, _ := h.phoneOf(leg); end.UUID != call.UUID {
-			peers = append(peers, end)
-		}
-	}
-	if len(peers) == len(members) {
-		return nil, false, nil
-	}
-	return peers, member, nil
+	return peers, member, err
 }
 
 // passOn is a transfer of a conference of two: as with the other leg of a bridge, the other one is sent to the destination
@@ -491,7 +525,9 @@ func (h *APIHandler) conferenceChanged(room, joins string) {
 
 // attendConference keeps a conference as good as a plain call for whoever is on it. It is called when a leg joins or leaves
 // the room, holds or resumes, when a participant's phone is another and when one doesn't come, and goes by what the room is then:
-//   - of two people left, each phone shows who the other is, and one hears the hold music of the other;
+//   - each phone shows who the other is; of several, whoever has been there longest and how many more there are. FreeSWITCH
+//     passes on what differs from the last time, so a client can take it as its cue to ask who is there;
+//   - of two people left, one hears the hold music of the other;
 //   - a participant who holds doesn't have the whole room hear their music (temp_hold_music, which FreeSWITCH forgets when
 //     it transfers their phone);
 //   - whoever a member talks to before an attended transfer takes that member's place (inline_destination);
@@ -501,15 +537,15 @@ func (h *APIHandler) attendConference(room string) {
 	h.attending.Lock()
 	defer h.attending.Unlock()
 	delete(h.aloneSince, room)
-	members, err := h.conferenceMembers(context.Background(), room)
+	mates, err := h.roommates(context.Background(), room)
 	if err != nil && !errors.Is(err, errConferenceEnded) {
 		log.Printf("[Conference] Failed to read who is in %s: %v", room, err)
 		return
 	}
-	if len(members) < 2 {
+	if len(mates) < 2 {
 		awaited := h.awaited(room)
 		switch {
-		case len(members) == 0:
+		case len(mates) == 0:
 			h.phones.Delete(room)
 			for _, leg := range awaited {
 				if leg.ConferenceAddedTo == room {
@@ -530,41 +566,33 @@ func (h *APIHandler) attendConference(room string) {
 		}
 		return
 	}
-	var ends []*CallContextInfo
-	var people []party
 	var phones []string
-	for _, member := range members {
-		leg, err := h.getCallContext(member.UUID)
-		if err != nil {
-			log.Printf("[Conference] Failed to read who %s is in %s: %v", member.UUID, room, err)
-			return
-		}
-		// It has just ended: the room is about to say so.
-		if !leg.Found {
-			return
-		}
-		end, who := h.phoneOf(leg)
-		ends, people = append(ends, end), append(people, who)
-		if leg.OtherLoopbackLeg == "" && leg.extension() != "" {
-			phones = append(phones, leg.extension()+"@"+leg.DomainName)
-		}
+	for _, mate := range mates {
 		switch {
-		case leg.OtherLoopbackLeg == "" && leg.InlineDestination == "":
-			h.attend("uuid_setvar %s inline_destination %s", leg.UUID, conferenceDestination(room))
-		case end.UUID != leg.UUID && end.ConferenceParticipantOf != room:
-			h.attend("uuid_setvar_multi %s temp_hold_music=silence;%s=%s", end.UUID, conferenceParticipantOf, room)
+		case mate.phone.UUID != mate.UUID:
+			if mate.phone.ConferenceParticipantOf != room {
+				h.attend("uuid_setvar_multi %s temp_hold_music=silence;%s=%s", mate.phone.UUID, conferenceParticipantOf, room)
+			}
+		case mate.leg.OtherLoopbackLeg == "":
+			if mate.leg.InlineDestination == "" {
+				h.attend("uuid_setvar %s inline_destination %s", mate.UUID, conferenceDestination(room))
+			}
+			if extension := mate.leg.extension(); extension != "" {
+				phones = append(phones, extension+"@"+mate.leg.DomainName)
+			}
 		}
 	}
 	h.phones.Store(room, phones)
-	for i, member := range members {
-		h.attend("conference %s stop all %d", room, member.ID)
-		if len(members) != 2 {
-			continue
+	for i, mate := range mates {
+		h.attend("conference %s stop all %d", room, mate.ID)
+		others := slices.Concat(mates[:i], mates[i+1:])
+		first := others[len(others)-1]
+		if len(others) == 1 {
+			if music := h.holdMusic(first.phone); music != "" {
+				h.attend("conference %s play %s %d", room, music, mate.ID)
+			}
 		}
-		if music := h.holdMusic(ends[1-i]); music != "" {
-			h.attend("conference %s play %s %d", room, music, member.ID)
-		}
-		h.display(ends[i], people[1-i])
+		h.display(mate.phone, first.who, len(others)-1)
 	}
 }
 
