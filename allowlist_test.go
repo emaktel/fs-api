@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 )
@@ -62,7 +64,7 @@ func (r *recordingESL) commands() []string {
 	return append([]string(nil), r.cmds...)
 }
 
-// writes are the commands that change something: reads (getvar, list) excluded.
+// writes are the commands that change something: reads (getvar, a conference's list) excluded.
 // Agent ownership never reads the shared connection (serial), so an
 // `agent list` here would be a regression the tests catch as a write.
 func (r *recordingESL) writes() []string {
@@ -70,7 +72,7 @@ func (r *recordingESL) writes() []string {
 	defer r.mu.Unlock()
 	var out []string
 	for _, c := range r.cmds {
-		if strings.HasPrefix(c, "api uuid_getvar ") {
+		if strings.HasPrefix(c, "api uuid_getvar ") || strings.HasSuffix(c, " json_list") {
 			continue
 		}
 		out = append(out, c)
@@ -120,6 +122,21 @@ func (d *fakeDumps) add(call, variable, value string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls[call] = map[string]any{"Unique-ID": call, "variable_" + variable: value}
+}
+
+// take removes a leg that put brings back.
+func (d *fakeDumps) take(call string) map[string]any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	vars := d.calls[call]
+	delete(d.calls, call)
+	return vars
+}
+
+func (d *fakeDumps) put(call string, vars map[string]any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls[call] = vars
 }
 
 func (d *fakeDumps) remove(call string) {
@@ -203,11 +220,14 @@ func newAllowlistHandlerWithDumps() (*APIHandler, *recordingESL, *fakeDumps) {
 	// A conference transfer joins the leg to the room, as FreeSWITCH would.
 	esl.reply = func(cmd string) (string, error) {
 		if f := strings.Fields(cmd); len(f) == 5 && f[1] == "uuid_transfer" && strings.HasPrefix(f[3], "conference:") {
-			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone+flags{mintwo}"))
+			dumps.set(f[2], "variable_conference_name", strings.TrimSuffix(strings.TrimPrefix(f[3], "conference:"), "@softphone"))
+		}
+		if room, ok := strings.CutSuffix(cmd, " json_list"); ok {
+			return dumps.listed(strings.TrimPrefix(room, "api conference ")), nil
 		}
 		return "+OK", nil
 	}
-	return &APIHandler{eslClient: esl, channelDumps: dumps, serial: fakeSerial{shared: esl}}, esl, dumps
+	return &APIHandler{eslClient: esl, channelDumps: dumps, serial: fakeSerial{shared: esl}, aloneSince: map[string]time.Time{}, expected: map[string][]string{}}, esl, dumps
 }
 
 // serve routes one request through the real router, as tenant `contexts`
@@ -335,6 +355,8 @@ func TestConferenceSoftphoneRequest(t *testing.T) {
 			h, esl, dumps := newAllowlistHandlerWithDumps()
 			dumps.set(alCall, "variable_conference_name", "sp-"+alCall)
 			dumps.set(alCall, "variable_outbound_caller_id_number", "+15145550199")
+			dumps.set(alCall, "Call-Direction", "inbound")
+			dumps.set(alCall, "variable_user_name", "201")
 			dumps.set(alCall, "variable_effective_caller_id_number", "201")
 			dumps.set(alCall, "variable_effective_caller_id_name", "Ana Roy")
 			withParticipantUUID(t, cfLeg)
@@ -343,7 +365,7 @@ func TestConferenceSoftphoneRequest(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil || rec.Code != http.StatusOK || answer.ParticipantUUID != cfLeg {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body)
 			}
-			want := "api conference sp-" + alCall + " bgdial {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=sp-" + alCall + ":toll_allow=domestic,international:effective_caller_id_number=201:effective_caller_id_name=Ana\\sRoy:outbound_caller_id_number=+15145550199:loopback_export=conference_added_to,toll_allow,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/+15145550100/" + alDomain + ` 201 Ana\sRoy`
+			want := "api bgapi originate {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=sp-" + alCall + ":toll_allow=domestic,international:effective_caller_id_number=201:effective_caller_id_name=Ana\\sRoy:outbound_caller_id_number=+15145550199:loopback_export=conference_added_to,toll_allow,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/+15145550100/" + alDomain + ` &conference(sp-` + alCall + `@softphone) undef undef Ana\sRoy 201`
 			if w := esl.writes(); len(w) != 1 || w[0] != want {
 				t.Fatalf("commands %q\nwant %q", w, want)
 			}
@@ -367,12 +389,55 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 		"api uuid_setvar " + alCall + " hangup_after_bridge false",
 		"api uuid_setvar " + alCall2 + " park_after_bridge true",
 		"api uuid_setvar " + alCall2 + " hangup_after_bridge false",
-		"api uuid_transfer " + alCall + " conference:" + room + "@softphone+flags{mintwo} inline",
-		"api uuid_transfer " + alCall2 + " conference:" + room + "@softphone+flags{mintwo} inline",
-		"api conference " + room + " bgdial {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=" + room + ":loopback_export=conference_added_to]loopback/1001/" + alDomain,
+		"api uuid_transfer " + alCall + " conference:" + room + "@softphone inline",
+		"api uuid_transfer " + alCall2 + " conference:" + room + "@softphone inline",
+		"api bgapi originate {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=" + room + ":loopback_export=conference_added_to]loopback/1001/" + alDomain + " &conference(" + room + "@softphone)",
 	}
 	if got := esl.writes(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("commands\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// Neither whoever is still being moved into the room nor whoever is dialed for it makes the first one there alone.
+func TestConferenceExpectsWhoeverIsOnTheirWay(t *testing.T) {
+	h, esl, dumps := newAllowlistHandlerWithDumps()
+	dumps.set(alCall, "variable_bridge_uuid", alCall2)
+	withParticipantUUID(t, cfLeg)
+	if rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "1001"}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	dumps.add(cfLeg, conferenceAddedTo, "sp-"+alCall)
+	for _, others := range [][]string{{alCall2, cfLeg}, {cfLeg}, {}} {
+		for _, id := range []string{alCall2, cfLeg} {
+			joined := "sp-" + alCall
+			if slices.Contains(others, id) {
+				joined = ""
+			}
+			dumps.set(id, "variable_conference_name", joined)
+		}
+		if got := h.awaited("sp-" + alCall); len(got) != len(others) {
+			t.Errorf("%d awaited, want %v", len(got), others)
+		}
+	}
+	if strings.Contains(strings.Join(esl.writes(), "\n"), "uuid_kill") {
+		t.Error("someone was hung up")
+	}
+}
+
+// The partner is known by whom the call dialed, but not once someone else was put in their place.
+func TestConferencePartnerIsKnownByWhatWasDialed(t *testing.T) {
+	for source, want := range map[string]bool{"": true, "1798127430:a:bl_xfer:205/acme.example.com/XML": true, "1798127430:a:uuid_br:b": false} {
+		h, esl, dumps := newAllowlistHandlerWithDumps()
+		dumps.set(alCall, "variable_bridge_uuid", alCall2)
+		dumps.set(alCall, "Call-Direction", "inbound")
+		dumps.set(alCall, "Caller-Destination-Number", "205")
+		dumps.set(alCall, "variable_transfer_source", source)
+		if rec := serve(h, "POST", "/v1/calls/"+alCall+"/conference", alDomain, map[string]any{"destination": "1001"}); rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+		if got := strings.Contains(strings.Join(esl.writes(), "\n"), "uuid_setvar "+alCall2+" conference_known_as 205"); got != want {
+			t.Errorf("after %q: %v, want %v", source, got, want)
+		}
 	}
 }
 

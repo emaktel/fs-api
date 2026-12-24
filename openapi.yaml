@@ -345,8 +345,13 @@ components:
           description: Dialplan extension, number or feature code
         leg:
           type: string
-          enum: [aleg, bleg, both]
+          enum: [aleg, bleg, other, both]
           default: aleg
+          description: >
+            Who to transfer: the call's own party, the other one (`bleg`), or both. When people were
+            added to the call, `bleg` is the one participant left with it in its conference, and the call
+            itself ends. `other` means the same as `bleg`; a release that knows nothing of this refuses it,
+            where `bleg` would transfer the call itself.
         dialplan:
           type: string
           enum: [XML]
@@ -405,6 +410,11 @@ components:
               state:
                 type: string
                 enum: [joined, ringing, ended]
+              number:
+                type: string
+                description: Who has joined, by their extension or outside number
+              name:
+                type: string
 
     BridgeRequest:
       type: object
@@ -889,6 +899,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Several people are in the call's conference, or the one left in it can't be transferred
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorMessage"
         "502":
           $ref: "#/components/responses/BadGateway"
 
@@ -902,7 +918,8 @@ paths:
         per-call room `sp-<uuid>` on the `softphone` conference profile, one `uuid_transfer` per
         leg (the partner's once its own bridge has ended), then dials `destination` into it via a
         loopback through the call's own dialplan
-        context; later adds reuse the room, which ends once one participant is left in it. The
+        context; later adds reuse the room, which ends once one participant is left in it. With two
+        left, each extension's phone shows who the other is, and hears their hold music. The
         participant sees the extension that adds them calling, and joins once they answer: until
         then nobody in the room hears them ring. The dialplan leg carries the variable
         `conference_added_to`, by which a dialplan can keep voicemail from answering for them. A call
@@ -984,7 +1001,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: The call isn't in a conference fs-api started, or that conference has ended
+          description: The call isn't in a conference fs-api started, or no longer
           content:
             application/json:
               schema:

@@ -41,8 +41,10 @@ var (
 	recordingPathPattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*\.(?:wav|mp3)$`)
 	// fs-api's own ad-hoc conference rooms: sp-<call uuid>.
 	conferenceRoomPattern = regexp.MustCompile(`^sp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	smallNumberPattern    = regexp.MustCompile(`^[0-9]{1,6}$`)
-	epochPattern          = regexp.MustCompile(`^[0-9]{1,10}$`)
+	// A file or stream as one argument of a command.
+	holdMusicPattern   = regexp.MustCompile(`^[^\s'\\]{1,255}$`)
+	smallNumberPattern = regexp.MustCompile(`^[0-9]{1,6}$`)
+	epochPattern       = regexp.MustCompile(`^[0-9]{1,10}$`)
 )
 
 const recordingsRoot = "/var/lib/freeswitch/recordings/"

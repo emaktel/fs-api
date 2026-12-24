@@ -31,18 +31,21 @@ var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 const maxESLBody = 1 << 20
 
 // eslSerialClient is an ESL client on its own connection that runs one
-// command at a time, for the commands whose reply decides who a call or an
-// agent belongs to (`uuid_dump` for call authorization and call details,
-// `callcenter_config agent list` and `agent add` for agent ownership).
+// command at a time, as FreeSWITCH does for each connection. One of them has
+// the commands whose reply decides who a call or an agent belongs to
+// (`uuid_dump` for call authorization and call details, `callcenter_config
+// agent list` and `agent add` for agent ownership); another has all the
+// handlers' others (eslCommands).
 //
-// eslgo does not match replies to requests (any waiter takes the next reply),
-// and a timed-out caller leaves its late reply for the next one. Here one
-// mutex is held across each write and its read, every command runs under a
-// deadline, and on any failure the connection is closed and redialed lazily
-// by the next command, so a late reply can never be read as another's.
+// ESL doesn't match replies to requests. One mutex is held across each write
+// and its read, every command runs under a deadline, and on any failure the
+// connection is closed and redialed lazily by the next command, so a late
+// reply can never be read as another's.
 type eslSerialClient struct {
 	addr     string
 	password string
+	// maxBody overrides maxESLBody when set.
+	maxBody int64
 
 	mu   sync.Mutex
 	conn *eslConn
@@ -123,12 +126,7 @@ func (c *eslSerialClient) ChannelDump(ctx context.Context, callUUID string) (map
 // (the agent list behind agent ownership, the agent add behind a claim); the
 // reply is this command's. mod_callcenter's "-ERR ..." reply is an error.
 func (c *eslSerialClient) API(ctx context.Context, cmd string) (string, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		return "", errors.New("serialized api command without a deadline")
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	body, err := c.runLocked(ctx, cmd)
+	body, err := c.Reply(ctx, cmd)
 	if err != nil {
 		return "", err
 	}
@@ -137,6 +135,16 @@ func (c *eslSerialClient) API(ctx context.Context, cmd string) (string, error) {
 		return "", fmt.Errorf("ESL error: %s", strings.TrimSpace(reply))
 	}
 	return reply, nil
+}
+
+// Reply runs one api command and answers with this command's reply, whatever it says.
+func (c *eslSerialClient) Reply(ctx context.Context, cmd string) ([]byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, errors.New("serialized api command without a deadline")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.runLocked(ctx, cmd)
 }
 
 // runLocked runs one api command, redialing once when a reused connection
@@ -181,6 +189,7 @@ func (c *eslSerialClient) apiLocked(ctx context.Context, cmd string) ([]byte, er
 		if err != nil {
 			return nil, err
 		}
+		conn.maxBody = c.maxBody
 		c.conn = conn
 		log.Printf("[ESL] Serialized command connection established")
 	}

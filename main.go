@@ -68,6 +68,10 @@ func main() {
 		ResolveSecret:   RESOLVE_SECRET,
 		Live:            live,
 		ChannelDumps:    channelDumps,
+
+		ConferenceChanged:  handler.conferenceChanged,
+		ConferencesUnheard: handler.attendConferences,
+		PhoneBridged:       handler.attendCall,
 	})
 	handler.eventSubscriber = eventSub
 
@@ -191,6 +195,7 @@ func main() {
 				return
 			case <-ticker.C:
 				eventSub.cleanupStaleRegistrations(1 * time.Hour)
+				handler.attendConferences()
 			}
 		}
 	}()

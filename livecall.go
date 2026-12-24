@@ -24,7 +24,7 @@ const (
 	// broadcasts' five events, which stay subscribed until the app switch.
 	liveCallSubscription = "event plain CHANNEL_CREATE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER " +
 		"CHANNEL_BRIDGE CHANNEL_UNBRIDGE CHANNEL_HOLD CHANNEL_UNHOLD CHANNEL_EXECUTE CHANNEL_HANGUP " +
-		"CHANNEL_HANGUP_COMPLETE CHANNEL_DESTROY CUSTOM " + watermarkSubclass
+		"CHANNEL_HANGUP_COMPLETE CHANNEL_DESTROY CUSTOM " + watermarkSubclass + " " + conferenceSubclass
 
 	// watermarkSubclass is the marker event the box fires into FreeSWITCH
 	// before a snapshot: its Event-Sequence is the snapshot's watermark, and
@@ -325,6 +325,11 @@ func liveCallFilters() []string {
 	for _, name := range strings.Fields(strings.TrimPrefix(liveCallSubscription, "event plain ")) {
 		switch {
 		case name == "CUSTOM" || name == evExecute:
+		case name == conferenceSubclass:
+			// Not who speaks, which a conference tells at every word.
+			for _, action := range conferenceActions {
+				lines = append(lines, "filter Action "+action)
+			}
 		case strings.Contains(name, "::"):
 			lines = append(lines, "filter Event-Subclass "+name)
 		default:

@@ -629,7 +629,10 @@ POST /v1/calls/{uuid}/transfer
 
 **Parameters**:
 - `destination` (required): Destination extension or number
-- `leg` (optional): Which leg to transfer - `"aleg"` (default), `"bleg"`, or `"both"`
+- `leg` (optional): Who to transfer - `"aleg"` (default), the call's own party; `"bleg"`, the other one; or `"both"`.
+  When people were added to the call (*Add to Conference*), `"bleg"` is the one participant left with it, and the call
+  itself ends, as the A-leg of a bridge does; `409` while there are several. `"other"` means the same as `"bleg"`: a
+  release that knows nothing of this refuses it, where `"bleg"` would transfer the call itself.
 - `dialplan` (optional): Dialplan type - defaults to `"XML"` when context is provided
 - `context` (optional): Dialplan context - if provided, dialplan will also be sent (defaults to "XML")
 
@@ -914,7 +917,7 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
 
 `participant_uuid` is the participant's leg from its first ring until it leaves. They join once they
 answer; until then nobody in the room hears them ring. The participant sees the extension that adds
-them calling (its `effective_caller_id_name` and `_number`), and an outside number sees what the
+them calling (its number, and its `effective_caller_id_name`), and an outside number sees what the
 extension's own calls present (its `outbound_caller_id_name` and `_number`).
 
 **Who is there**:
@@ -927,21 +930,32 @@ curl "http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcdef/confe
   "status": "success",
   "conference": "sp-a1b2c3d4-e5f6-7890-1234-567890abcdef",
   "participants": [
-    { "uuid": "a1b2c3d4-e5f6-7890-1234-567890abcdef", "state": "joined" },
-    { "uuid": "b7d1c2e3-1111-4222-8333-444455556666", "state": "joined" },
+    { "uuid": "a1b2c3d4-e5f6-7890-1234-567890abcdef", "state": "joined", "number": "101", "name": "Ana Roy" },
+    { "uuid": "b7d1c2e3-1111-4222-8333-444455556666", "state": "joined", "number": "+15145550142" },
     { "uuid": "0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a", "state": "ringing" }
   ]
 }
 ```
-Every leg that has joined is listed. A leg that hasn't is only known by its uuid, so ask about it with
+Every leg that has joined is listed, with who is on it: an extension, or an outside number. An extension that is forwarded to
+an outside phone is listed as the extension. A leg that hasn't is only known by its uuid, so ask about it with
 `participant` (repeatable, 20 at most): `ringing`, or `ended` once it declined, didn't answer or left.
-A call that isn't in a conference fs-api started, or whose conference has ended, answers `409`.
+A call that isn't in a conference fs-api started, or no longer, answers `409`.
 
 **Removing someone**, whether they have joined or still ring:
 ```bash
 curl -X DELETE http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcdef/conference/0c6f1f0e-6f1c-4f0b-9d53-0f6f4f3f2b1a \
   -H "X-Allowed-Contexts: customer1.example.com"
 ```
+
+**While it lasts**, a conference is as good as a plain call for whoever is on it. fs-api sees to it as people join, leave,
+hold and resume:
+- Once two people are left, each extension's phone shows who the other is (`uuid_display`), and one hears the hold music of
+  the other. Either can transfer the other, with `leg` `bleg`.
+- Someone who holds a call of three doesn't have the others hear their hold music.
+- Whoever completes an attended transfer from their phone puts its target in their place in the conference
+  (`inline_destination`).
+- Whoever is left alone is hung up after a second, unless someone who was added still rings. Once everyone has left, whoever
+  still rings stops ringing.
 
 **Notes**:
 - Needs a conference profile named **`softphone`** in `conference.conf` (FusionPBX: Conference
@@ -955,14 +969,18 @@ curl -X DELETE http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abc
     <param name="comfort-noise" value="false"/>
   </profile>
   ```
-  The endpoint verifies the join (it reads `conference_name` until both legs have it) and returns
-  `503` when it doesn't complete, as it doesn't without the profile.
-- Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone+flags{mintwo} inline`,
-  after `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once
-  it is parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
-- `mintwo` ends the room, and the call left in it, once a single participant remains.
-- Participants are dialed via background `conference … bgdial`, so `200` means **queued**: ask who is
-  there to learn whether they answered.
+  The endpoint verifies the join (it lists the room until both legs are in it) and returns `503` when it
+  doesn't complete, as it doesn't without the profile. A `suppress-events` of the profile must leave
+  `add-member` and `del-member` alone: they are how fs-api hears who comes and goes.
+- Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone inline`, after
+  `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once it is
+  parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
+- The conference flag `mintwo` would end the room before the target of an attended transfer has joined it, so
+  fs-api hangs up whoever stays alone itself. It looks at every room when it connects to FreeSWITCH, and every
+  5 minutes, for an end it didn't hear of.
+- Participants are dialed in the background, so `200` means **queued**: ask who is there to learn whether
+  they answered. It is an `originate` of its own, not the conference's `bgdial`: FreeSWITCH (1.10.12) crashes
+  when a conference ends while its `bgdial` still rings someone.
 - The participant is dialed through the call's own dialplan, where the variable `conference_added_to`
   names the room. Whatever answers there joins, voicemail too: it would greet the room and record it.
   To count an extension that doesn't answer as unanswered, hang up in the dialplan extension that leads
@@ -1249,14 +1267,14 @@ For calls initiated via `/v1/calls/originate`, fs-api tracks the call UUID and f
 
 With `LIVE_CALL_EMITTER=on`, fs-api reports every call's legs to the database, which keeps a live call table from them (through its `live_call_ingest` RPC). It runs beside the broadcasts above, which are unchanged.
 
-- **Filter.** The event connection also subscribes to progress, unbridge, hold, `CHANNEL_EXECUTE` and `CHANNEL_HANGUP_COMPLETE`. Each event becomes at most one leg change, only when one of the leg's facts changes (answered, progress, bridged to, held, the application among bridge, ivr, callcenter, conference, voicemail, socket, rxfax (a fax received), transfer and FusionPBX's voicemail, ring group and survey Lua apps, ended). A phone's transfer (REFER) is marked `transferor` on the change where the leg the REFER came in on gets `transfer_disposition=recv_replace`, exactly one leg per transfer, blind or attended. FreeSWITCH raises no transfer event of its own, since sofia's need `fire-transfer-events`, which no profile sets, and a dialplan transfer writes no disposition. A change carries the leg's whole state and its identifying fields. ESL `filter` lines on the event connection keep the `CHANNEL_EXECUTE` of every other application inside FreeSWITCH (most of the stream: every `set` and `export` a dialplan runs), and a Lua application that changes no fact is dropped before it is parsed. An event the broadcasts don't take is read with a scan of the headers the emitter uses, not the full parse.
+- **Filter.** The event connection also subscribes to progress, unbridge, `CHANNEL_EXECUTE` and `CHANNEL_HANGUP_COMPLETE`. Each event becomes at most one leg change, only when one of the leg's facts changes (answered, progress, bridged to, held, the application among bridge, ivr, callcenter, conference, voicemail, socket, rxfax (a fax received), transfer and FusionPBX's voicemail, ring group and survey Lua apps, ended). A phone's transfer (REFER) is marked `transferor` on the change where the leg the REFER came in on gets `transfer_disposition=recv_replace`, exactly one leg per transfer, blind or attended. FreeSWITCH raises no transfer event of its own, since sofia's need `fire-transfer-events`, which no profile sets, and a dialplan transfer writes no disposition. A change carries the leg's whole state and its identifying fields. ESL `filter` lines on the event connection keep the `CHANNEL_EXECUTE` of every other application inside FreeSWITCH (most of the stream: every `set` and `export` a dialplan runs), and of conferences all but who joins and leaves; a Lua application that changes no fact is dropped before it is parsed. An event the broadcasts don't take is read with a scan of the headers the emitter uses, not the full parse.
 - **Order.** The read loop appends each change before handing the event to any goroutine, so the queue holds the stream's order.
 - **Account gate.** An inbound root's changes, and its other legs', wait until its first routing step (a bridge, or one of the applications above other than transfer) or its answer, whichever comes first: an answered call is being handled (a fax received, a feature code) and its record will list it. A call that ends before either is sent at its hang-up when FusionPBX named its account in `domain_name` (the DID's route sets it while the call routes, a phone's directory entry from the start), so every call that reaches an account is in live state however short; one whose route named no account (a number no destination matches) is never sent, nor is an INVITE refused at its digest challenge, which FreeSWITCH reports by its hang-up alone. A call originated through the API is not gated.
 - **Queue and sender.** In memory, at most 3,000 changes. One batch in flight, 200 ms after its oldest change or at 200 changes. A 2xx acknowledges it. A `400` with SQLSTATE `22023` (the ingest refusing a malformed batch, our bug) is dropped and logged with `ALERT`. Anything else is retried with backoff from 200 ms to 5 s, with an `ALERT` line after a minute of failures. Changes older than 60 s are discarded, and so is the oldest change when the queue is full; a snapshot then repairs the state. An empty batch every 30 s is the heartbeat.
 - **Snapshots** run on every event-connection connect and after a discard. The box fires a `CUSTOM emak::live_call_watermark` event; its `Event-Sequence` is the watermark and its place in the stream is the snapshot's place in the queue. It then lists the channels on its own ESL connection (`show channels as json`, `uuid_dump` per channel) and sends them in parts, the last marked final.
 - **Shutdown.** On SIGTERM fs-api stops reading and sends what is queued for up to 5 s before it exits.
 
-**Turn it off on a box** without a deploy: set `LIVE_CALL_EMITTER=off` in the service's environment and `systemctl restart fs-api`. The subscription then goes back to the five broadcast events.
+**Turn it off on a box** without a deploy: set `LIVE_CALL_EMITTER=off` in the service's environment and `systemctl restart fs-api`. The subscription then goes back to the events the broadcasts and conferences need.
 
 **Logs.** Every line starts with `[LiveCall]`. Once a minute there is one report line: events read and kept by name, `lag`, from FreeSWITCH's `Event-Date-Timestamp` to the read loop finishing with the event, and `loop`, the read loop's own part from reading the frame (p50, p99, max; FreeSWITCH's stamp clock runs up to about 20 ms behind the system's and its event socket delivers in ticks of about 20 ms, so `lag` has a floor of its own and `loop` is what fs-api spends), queue depth, batches (ok, refused, retried, latency), fs-api's CPU (percent of one core) and resident memory, and counters (`seq_not_increasing`, `leg_seq_not_increasing`, `gate_*`: `gate_ended_unrouted` a call sent at its hang-up, `gate_no_account` one that reached no account, `discarded_*`, `snapshots`). The lines hold counts and timings only, never a number, a name or a caller ID. Watch them with `journalctl -u fs-api | grep LiveCall`.
 
@@ -1282,7 +1300,7 @@ With `LIVE_CALL_EMITTER=on`, fs-api reports every call's legs to the database, w
 ├── auth.go           # Context authorization logic
 ├── middleware.go     # HTTP middleware functions
 ├── types.go          # Call control request/response structures
-├── esl.go            # FreeSWITCH ESL client (shared eslgo connection: call control, show commands)
+├── esl.go            # The handlers' FreeSWITCH commands (call control, show commands), on a serialized connection
 ├── esl_client.go     # Raw ESL framing; serialized uuid_dump client; one connection per originate
 ├── utils.go          # Validation and logging helpers
 ├── openapi.yaml      # OpenAPI 3.0 specification
@@ -1294,7 +1312,7 @@ With `LIVE_CALL_EMITTER=on`, fs-api reports every call's legs to the database, w
 
 ### ESL Integration
 
-The API uses the `github.com/percipia/eslgo` library for FreeSWITCH Event Socket Library communication. This provides a production-ready ESL client with connection pooling and automatic reconnection.
+fs-api speaks to FreeSWITCH's event socket itself (`esl_client.go`): each connection runs one command at a time, so a reply is always its own command's, and is dialed again once FreeSWITCH has dropped it. `github.com/percipia/eslgo` provides the event type.
 
 ## Building from Source
 

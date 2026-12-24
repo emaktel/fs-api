@@ -26,14 +26,30 @@ type CallContextInfo struct {
 	UUID        string
 	AccountCode string
 	Found       bool
-	// Channel variables AddToConference needs; "" when unset.
-	DomainName        string
-	ConferenceName    string
-	BridgeUUID        string
-	ChannelState      string
-	ConferenceAddedTo string
-	SIPCallID         string
-	// The extension's caller ID: inside (effective), and outside (outbound).
+	// Channel variables a conference needs; "" when unset.
+	DomainName              string
+	ConferenceName          string
+	BridgeUUID              string
+	ChannelState            string
+	ConferenceAddedTo       string
+	ConferenceParticipantOf string
+	SIPCallID               string
+	// OtherLoopbackLeg is, on a loopback, its other half.
+	OtherLoopbackLeg  string
+	InlineDestination string
+	// Held is a phone that has put the call on hold.
+	Held bool
+	// Who is at the end of the leg (whoIsOn): Inbound when they called in, and not FreeSWITCH them.
+	Inbound           bool
+	CallerName        string
+	CallerNumber      string
+	UserName          string
+	PresenceID        string
+	SIPToUser         string
+	DestinationNumber string
+	KnownAs           string
+	TransferSource    string
+	// The caller ID the leg presents: inside (effective), and outside (outbound).
 	EffectiveCallerIDNumber string
 	EffectiveCallerIDName   string
 	OutboundCallerIDNumber  string
@@ -110,7 +126,20 @@ func contextFromDump(callUUID string, dumpData map[string]any) *CallContextInfo 
 		BridgeUUID:              str("variable_bridge_uuid"),
 		ChannelState:            str("Channel-State"),
 		ConferenceAddedTo:       str("variable_" + conferenceAddedTo),
+		ConferenceParticipantOf: str("variable_" + conferenceParticipantOf),
 		SIPCallID:               str("variable_sip_call_id"),
+		OtherLoopbackLeg:        str("variable_other_loopback_leg_uuid"),
+		InlineDestination:       str("variable_inline_destination"),
+		Held:                    str("Channel-Call-State") == "HELD",
+		Inbound:                 str("Call-Direction") == "inbound",
+		CallerName:              str("Caller-Orig-Caller-ID-Name"),
+		CallerNumber:            str("Caller-Orig-Caller-ID-Number"),
+		UserName:                str("variable_user_name"),
+		PresenceID:              str("variable_presence_id"),
+		SIPToUser:               str("variable_sip_to_user"),
+		DestinationNumber:       str("Caller-Destination-Number"),
+		KnownAs:                 str("variable_" + conferenceKnownAs),
+		TransferSource:          str("variable_transfer_source"),
 		EffectiveCallerIDNumber: str("variable_effective_caller_id_number"),
 		EffectiveCallerIDName:   str("variable_effective_caller_id_name"),
 		OutboundCallerIDNumber:  str("variable_outbound_caller_id_number"),

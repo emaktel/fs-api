@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -183,6 +184,13 @@ type EventSubscriber struct {
 
 	// channelDumps reads the caller's leg of a call that rings.
 	channelDumps channelDumper
+
+	// conferenceChanged is told of a room each time what is to be done for it may have changed, with the leg that `joins` it,
+	// if any, and conferencesUnheard that such times may have been missed.
+	conferenceChanged  func(room, joins string)
+	conferencesUnheard func()
+	// phoneBridged is told of an extension's phone (201@example.com) and the leg that answered a call it placed.
+	phoneBridged func(phone, partner string)
 }
 
 // EventSubscriberConfig holds configuration for the event subscriber.
@@ -200,6 +208,10 @@ type EventSubscriberConfig struct {
 	Live *liveCallEmitter
 
 	ChannelDumps channelDumper
+
+	ConferenceChanged  func(room, joins string)
+	ConferencesUnheard func()
+	PhoneBridged       func(phone, partner string)
 }
 
 func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
@@ -221,6 +233,10 @@ func NewEventSubscriber(cfg EventSubscriberConfig) *EventSubscriber {
 		retryBaseDelay:  defaultBroadcastRetryBaseDelay,
 		live:            cfg.Live,
 		channelDumps:    cfg.ChannelDumps,
+
+		conferenceChanged:  cfg.ConferenceChanged,
+		conferencesUnheard: cfg.ConferencesUnheard,
+		phoneBridged:       cfg.PhoneBridged,
 	}
 }
 
@@ -287,13 +303,43 @@ func (es *EventSubscriber) Start(ctx context.Context) {
 
 // eventSubscription is the `event plain` command sent on the event
 // connection when the live call emitter is off (liveCallSubscription when on).
-const eventSubscription = "event plain CHANNEL_CREATE CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_BRIDGE CHANNEL_DESTROY"
+const eventSubscription = "event plain CHANNEL_CREATE CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_BRIDGE CHANNEL_DESTROY CHANNEL_HOLD CHANNEL_UNHOLD CUSTOM " + conferenceSubclass
 
-// legacyEvents are the events handleEvent's broadcasts take: the emitter's
-// wider subscription must not change what they forward.
+// legacyEvents are the events handleEvent takes: the emitter's wider
+// subscription must not change what its broadcasts forward.
 var legacyEvents = map[string]bool{
 	"CHANNEL_CREATE": true, "CHANNEL_ANSWER": true, "CHANNEL_HANGUP": true, "CHANNEL_BRIDGE": true, "CHANNEL_DESTROY": true,
+	"CHANNEL_HOLD": true, "CHANNEL_UNHOLD": true,
 }
+
+// conferenceSubclass is the event of all that happens in a conference; conferenceActions are the two of it that change who is there.
+const conferenceSubclass = "conference::maintenance"
+
+var conferenceActions = []string{"add-member", "del-member"}
+
+// roomChanged is the room of fs-api that a raw event says someone joined or left, and the leg that `joins` it; `about` is
+// whether the event is about a conference.
+func roomChanged(body []byte) (room, joins string, about bool) {
+	if eslDecode(rawHeader(body, "Event-Subclass")) != conferenceSubclass {
+		return "", "", false
+	}
+	room = rawHeader(body, "Conference-Name")
+	action := rawHeader(body, "Action")
+	if !slices.Contains(conferenceActions, action) || !conferenceRoomPattern.MatchString(room) {
+		return "", "", true
+	}
+	if action == "add-member" {
+		joins = rawHeader(body, "Unique-ID")
+	}
+	return room, joins, true
+}
+
+// legEvents, of a leg in one of fs-api's rooms or on its way there, are the others attendConference has something to do after.
+var legEvents = map[string]bool{"CHANNEL_BRIDGE": true, "CHANNEL_HOLD": true, "CHANNEL_UNHOLD": true, "CHANNEL_DESTROY": true}
+
+// displayDelay leaves FreeSWITCH the time to tell the phones of a new bridge what it makes of it: what
+// attendConference tells them has to come after.
+const displayDelay = 500 * time.Millisecond
 
 // connect runs one event connection until it ends, returning nil only on shutdown.
 //
@@ -339,6 +385,9 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 		return fmt.Errorf("clear deadline: %w", err)
 	}
 	log.Printf("[Events] Subscribed: %s", strings.TrimPrefix(subscription, "event plain "))
+	if es.conferencesUnheard != nil {
+		go es.conferencesUnheard()
+	}
 
 	writer := &eventConnWriter{conn: conn, timeout: es.eventProbe.timeout}
 	probeCtx, probeCancel := context.WithCancel(ctx)
@@ -370,6 +419,12 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 		switch ct := hdr.Get("Content-Type"); ct {
 		case "text/event-plain":
 			readAt := time.Now()
+			if room, joins, about := roomChanged(body); about {
+				if room != "" && es.conferenceChanged != nil {
+					go es.conferenceChanged(room, joins)
+				}
+				continue
+			}
 			if es.live != nil {
 				if es.live.skipRaw(body, readAt) {
 					continue
@@ -389,7 +444,7 @@ func (es *EventSubscriber) connect(ctx context.Context) error {
 				es.live.observe(eventFields(event.Headers), readAt)
 			}
 			if legacyEvents[event.Headers.Get("Event-Name")] {
-				go es.handleEvent(event)
+				es.handleEvent(event)
 			}
 		case "text/disconnect-notice":
 			return fmt.Errorf("FreeSWITCH sent a disconnect-notice")
@@ -438,6 +493,8 @@ func parsePlainEvent(body []byte) (*eslgo.Event, error) {
 	return &eslgo.Event{Headers: headers}, nil
 }
 
+// handleEvent takes the events in the order FreeSWITCH sent them, a leg's hangup before its end. The connection is read
+// no further meanwhile, so whatever asks someone else goes on by itself.
 func (es *EventSubscriber) handleEvent(event *eslgo.Event) {
 	eventName := event.Headers.Get("Event-Name")
 	callUUID := event.Headers.Get("Unique-ID")
@@ -453,7 +510,7 @@ func (es *EventSubscriber) handleEvent(event *eslgo.Event) {
 		// Detect b-legs ringing extensions (FreeSWITCH calling out to a user's phone).
 		// direction=outbound in a domain context means an extension is being rung.
 		if direction == "outbound" && callerContext != "public" && callerContext != "" {
-			es.handleExtensionRing(event, callUUID, callerContext)
+			go es.handleExtensionRing(event, callUUID, callerContext)
 		}
 	}
 
@@ -468,6 +525,29 @@ func (es *EventSubscriber) handleEvent(event *eslgo.Event) {
 		es.ringMu.Lock()
 		delete(es.ringRegistry, callUUID)
 		es.ringMu.Unlock()
+	}
+
+	if eventName == "CHANNEL_BRIDGE" && es.phoneBridged != nil {
+		user, partner := eslDecode(event.Headers.Get("variable_user_name")), event.Headers.Get("Bridge-B-Unique-ID")
+		if user != "" && canonicalUUID.MatchString(partner) {
+			go es.phoneBridged(user+"@"+eslDecode(event.Headers.Get("variable_domain_name")), partner)
+		}
+	}
+
+	// The room itself says that a member has left it.
+	hasLeft := eventName == "CHANNEL_DESTROY" && event.Headers.Get("variable_conference_name") != ""
+	if es.conferenceChanged != nil && legEvents[eventName] && !hasLeft {
+		if room := conferenceOf(event); room != "" {
+			go func() {
+				if eventName == "CHANNEL_BRIDGE" {
+					time.Sleep(displayDelay)
+				}
+				es.conferenceChanged(room, "")
+			}()
+		}
+	}
+	if eventName == "CHANNEL_HOLD" || eventName == "CHANNEL_UNHOLD" {
+		return
 	}
 
 	// Originated call tracking — only forward events for calls we started via /calls/originate

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -38,11 +40,20 @@ type APIHandler struct {
 	originateESL    eslOneShot
 	originateSlots  chan struct{}
 	eventSubscriber *EventSubscriber
+	// attending has one conference attended to at a time (attendConference). By room: since when a single leg is left, and
+	// the legs this fs-api has moved or dialed into it.
+	attending  sync.Mutex
+	aloneSince map[string]time.Time
+	expected   map[string][]string
+	// phones are the extensions ([]string, 201@example.com) whose phones are members of a room, by its name.
+	phones sync.Map
 }
 
 func NewAPIHandler(eslHost, eslPort, eslPassword string, serial *eslSerialClient) *APIHandler {
 	return &APIHandler{
-		eslClient:      NewESLClient(eslHost, eslPort, eslPassword),
+		eslClient:      newESLCommands(eslHost, eslPort, eslPassword),
+		aloneSince:     map[string]time.Time{},
+		expected:       map[string][]string{},
 		channelDumps:   serial,
 		serial:         serial,
 		originateESL:   newESLOneShot(eslHost, eslPort, eslPassword),
@@ -156,7 +167,8 @@ func (h *APIHandler) TransferCall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate call context
-	if _, ok := h.validateCallContext(w, r, callUUID); !ok {
+	callInfo, ok := h.validateCallContext(w, r, callUUID)
+	if !ok {
 		return
 	}
 
@@ -196,9 +208,29 @@ func (h *APIHandler) TransferCall(w http.ResponseWriter, r *http.Request) {
 
 	// Validate leg parameter
 	leg := strings.ToLower(req.Leg)
+	// "other" is "bleg" by a name that releases without conferencePeers refuse: they transfer the call itself instead.
+	if leg == "other" {
+		leg = "bleg"
+	}
 	if leg != "aleg" && leg != "bleg" && leg != "both" {
-		h.respondError(w, r, "leg must be 'aleg', 'bleg', or 'both'", http.StatusBadRequest)
+		h.respondError(w, r, "leg must be 'aleg', 'bleg', 'other', or 'both'", http.StatusBadRequest)
 		return
+	}
+
+	if leg == "bleg" {
+		peers, member, err := h.conferencePeers(r.Context(), callInfo)
+		switch {
+		case err != nil:
+			h.respondError(w, r, fmt.Sprintf("Failed to read the call's conference: %v", err), h.getErrorStatusCode(err))
+			return
+		case len(peers) == 1:
+			h.passOn(w, r, callInfo, peers[0], req)
+			return
+		case len(peers) > 1 && member:
+			h.respondError(w, r, "Several people are in the call's conference: only the last one left with it can be transferred", http.StatusConflict)
+			return
+		}
+		// A participant is bridged to their loopback: with several others, the destination takes their place among them.
 	}
 
 	// Build the command: uuid_transfer <uuid> [-bleg|-both] <dest-exten> [<dialplan>] [<context>]
@@ -1212,11 +1244,9 @@ func (h *APIHandler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// waitForConferenceJoin polls until every leg reports it has joined `room`. mod_conference sets
-// the channel variable conference_name on a member only AFTER the async join completes, so a
-// single immediate read races it; this polls (~150ms × 30 ≈ 4.5s budget) and returns true once
-// all legs are in, or false if the join never completes (profile missing/disabled, leg dropped).
-// Each read is the leg's own uuid_dump on the serialized connection.
+// waitForConferenceJoin polls until the room lists every leg: the join is async, so a single
+// immediate read races it. It gives up after ~150ms × 30 ≈ 4.5s: the join never completes when the
+// profile is missing or disabled, or a leg dropped.
 func (h *APIHandler) waitForConferenceJoin(legs []string, room string) bool {
 	const attempts = 30
 	const interval = 150 * time.Millisecond
@@ -1224,15 +1254,8 @@ func (h *APIHandler) waitForConferenceJoin(legs []string, room string) bool {
 		if i > 0 {
 			time.Sleep(interval)
 		}
-		allJoined := true
-		for _, leg := range legs {
-			info, err := h.getCallContext(leg)
-			if err != nil || !info.Found || info.ConferenceName != room {
-				allJoined = false
-				break
-			}
-		}
-		if allJoined {
+		members, err := h.conferenceMembers(context.Background(), room)
+		if err == nil && !slices.ContainsFunc(legs, func(leg string) bool { return !isMember(members, leg) }) {
 			return true
 		}
 	}
@@ -1255,8 +1278,8 @@ func (h *APIHandler) waitForPark(leg string) {
 }
 
 // sanitizeCallerIDNumber keeps only valid caller-ID-number characters (digits and a leading
-// +). This both prevents argument injection and avoids spaces, which would break the bgdial
-// dialstring parsing.
+// +). This both prevents argument injection and avoids spaces, which would break the dial
+// string's parsing.
 func sanitizeCallerIDNumber(raw string) string {
 	var b strings.Builder
 	for _, c := range raw {
@@ -1271,9 +1294,9 @@ func sanitizeCallerIDNumber(raw string) string {
 // dials `destination` into it ("add people"). A bridge is strictly 2-party, so escalating a
 // 1:1 to 3+ needs a mixer — mod_conference. On the first add it moves the call AND its bridged
 // partner into a per-call ad-hoc room on the silent `softphone` conference profile; subsequent
-// adds reuse the room, which ends once one leg is left in it (mintwo). The new participant is
-// dialed as if the extension called them (buildConferenceDialString, conferenceCallerID), on a leg
-// whose uuid the answer gives.
+// adds reuse the room, which is attended to for as long as it lasts (attendConference). The new
+// participant is dialed as if the extension called them (buildConferenceDialString,
+// conferenceCallerID), on a leg whose uuid the answer gives.
 //
 // Merge correctness (verified against FreeSWITCH source):
 //   - We do NOT use `uuid_transfer -both`: it resolves the partner from the SWITCH_BRIDGE_VARIABLE
@@ -1282,7 +1305,7 @@ func sanitizeCallerIDNumber(raw string) string {
 //     we resolve the partner explicitly, pre-arm park_after_bridge=true on both legs (park is
 //     evaluated before hangup, so a torn-down leg is HELD not dropped), and transfer each leg,
 //     the partner once it is parked.
-//   - uuid_transfer is ASYNC, so we POLL conference_name until both legs have joined rather than
+//   - uuid_transfer is ASYNC, so we POLL the room's members until both legs have joined rather than
 //     reading once (which races the join → false failure).
 //   - Joining via the `conference:` named-bridge form sets CFLAG_BRIDGE_TO, which (together with
 //     the silent profile) suppresses the "you are the only person" announcement / enter tones.
@@ -1326,22 +1349,22 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Silent ad-hoc conference profile (FusionPBX DB profile "softphone": no enter/exit tones, no
-	// "you are the only person" announcement, no MOH, no comfort noise) so a merge is seamless.
-	const conferenceProfile = "softphone"
-	room := "sp-" + callUUID
-
 	// If the call is already in a conference, reuse that room; otherwise move the live bridge
-	// into a new per-call room. A getvar error here is NOT "not conferenced" — fail fast (SP-L12).
-	existing := callInfo.ConferenceName
-	if existing != "" {
-		// Only fs-api's own ad-hoc rooms (sp-<call uuid>) are reused: another
-		// conference the call joined may be another tenant's room.
-		if !conferenceRoomPattern.MatchString(existing) {
-			h.respondError(w, r, "Call is in a conference fs-api didn't start; participants can't be added to it here", http.StatusConflict)
-			return
-		}
-		room = existing
+	// into a new per-call room. An error here is NOT "not conferenced" — fail fast (SP-L12).
+	room := "sp-" + callUUID
+	// Only fs-api's own ad-hoc rooms (sp-<call uuid>) are reused: another
+	// conference the call joined may be another tenant's room.
+	if callInfo.ConferenceName != "" && !conferenceRoomPattern.MatchString(callInfo.ConferenceName) {
+		h.respondError(w, r, "Call is in a conference fs-api didn't start; participants can't be added to it here", http.StatusConflict)
+		return
+	}
+	members, err := h.membersWith(r.Context(), callInfo)
+	if err != nil {
+		h.respondError(w, r, fmt.Sprintf("Failed to read the call's conference: %v", err), h.getErrorStatusCode(err))
+		return
+	}
+	if members != nil {
+		room = callInfo.ConferenceName
 	} else {
 		// Resolve the bridge partner explicitly (see the -both caveat in the doc comment). An
 		// empty partner is valid — a single, unbridged leg — not an error.
@@ -1367,6 +1390,11 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			legs = append(legs, partner)
+			// Whom the call dialed is what its partner is known by, unless someone has put another in their place since.
+			dialed := callInfo.DestinationNumber
+			if callInfo.Inbound && !strings.Contains(callInfo.TransferSource, ":uuid_br:") && conferenceTargetPattern.MatchString(dialed) {
+				h.attend("uuid_setvar %s %s %s", partner, conferenceKnownAs, dialed)
+			}
 		}
 
 		// Pre-arm hangup guards on every leg BEFORE transferring, so a leg whose bridge tears
@@ -1376,20 +1404,22 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 			h.eslClient.SendCommand(fmt.Sprintf("api uuid_setvar %s hangup_after_bridge false", leg))
 		}
 
+		h.expect(room, legs...)
+
 		// Move each leg into the room explicitly via the `conference:` named-bridge form.
 		for i, leg := range legs {
 			if i > 0 {
 				h.waitForPark(leg)
 			}
-			if _, err := h.eslClient.SendCommand(fmt.Sprintf("api uuid_transfer %s conference:%s@%s+flags{mintwo} inline", leg, room, conferenceProfile)); err != nil {
+			if _, err := h.eslClient.SendCommand(fmt.Sprintf("api uuid_transfer %s %s inline", leg, conferenceDestination(room))); err != nil {
 				h.respondError(w, r, fmt.Sprintf("Failed to start conference: %v", err), h.getErrorStatusCode(err))
 				return
 			}
 		}
 
-		// uuid_transfer is async (+OK = queued, not joined), so POLL until every original leg
-		// reports conference_name == room. 503 only if the join never completes (e.g. the
-		// profile is missing/disabled) — never from reading too early (SP-H7, race-free).
+		// uuid_transfer is async (+OK = queued, not joined), so POLL until the room has every
+		// original leg. 503 only if the join never completes (e.g. the profile is
+		// missing/disabled) — never from reading too early (SP-H7, race-free).
 		if !h.waitForConferenceJoin(legs, room) {
 			h.respondError(w, r,
 				fmt.Sprintf("Conference join did not complete — the %q conference profile may be missing or disabled on this server", conferenceProfile),
@@ -1399,13 +1429,13 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	participant := newParticipantUUID()
-	dial := buildConferenceDialString(callInfo, room, participant, tollAllow, dest) + conferenceCallerID(callInfo)
-	if _, err := h.eslClient.SendCommand(fmt.Sprintf("api conference %s bgdial %s", room, dial)); err != nil {
+	if _, err := h.eslClient.SendCommand("api " + conferenceDial(callInfo, room, participant, tollAllow, dest)); err != nil {
 		h.respondError(w, r, fmt.Sprintf("Failed to add participant: %v", err), h.getErrorStatusCode(err))
 		return
 	}
+	h.expect(room, participant)
 
-	// bgdial returns before the dial does, so this says "queued": ListConferenceParticipants tells
+	// FreeSWITCH answers before it dials, so this says "queued": ListConferenceParticipants tells
 	// whether the participant rings, has joined or is gone.
 	h.respondJSON(w, r, ConferenceAddedResponse{Status: "success", Message: fmt.Sprintf("Queued %s into conference %s", dest, room), ParticipantUUID: participant})
 }

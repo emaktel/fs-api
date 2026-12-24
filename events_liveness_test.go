@@ -223,3 +223,38 @@ func TestEventConnectionSkipsOversizedFrame(t *testing.T) {
 		t.Fatalf("no skip log: %q", logs.String())
 	}
 }
+
+// A leg's hangup and its end come together, and the first tells what the second forgets.
+func TestEventsAreHandledInTheirOrder(t *testing.T) {
+	const legs = 40
+	worker := newCaptureServer(t)
+	events := make(chan net.Conn, 1)
+	fs := newFakeFreeSWITCH(t, "ClueCon-test", func(_ int, _ string, conn net.Conn) bool {
+		select {
+		case events <- conn:
+		default:
+		}
+		io.WriteString(conn, apiResponseFrame("UP\n"))
+		return false
+	})
+	host, port := fs.hostPort()
+	es := newHandlerSubscriber(t, EventSubscriberConfig{ESLHost: host, ESLPort: port, ESLPassword: "ClueCon-test", BroadcastURL: worker.URL})
+	es.eventProbe = probeTiming{interval: 20 * time.Millisecond, timeout: 3 * time.Second}
+	var ends strings.Builder
+	for i := range legs {
+		leg := fmt.Sprintf("a1b2c3d4-0000-4000-8000-0000000001%02d", i)
+		es.ringRegistry[leg] = &ringRegistration{tenants: []tenantRecipients{{domainUuid: fxDomainA, userUuids: []string{fxUser1}}}, extension: "101", createdAt: time.Now()}
+		for _, name := range []string{"CHANNEL_HANGUP", "CHANNEL_DESTROY"} {
+			ends.WriteString(eventPlainFrame([][2]string{{"Event-Name", name}, {"Unique-ID", leg}, {"Hangup-Cause", "NORMAL_CLEARING"}}))
+		}
+	}
+	defer startSubscriber(t, es)()
+	io.WriteString(<-events, ends.String())
+	told := map[any]bool{}
+	for range legs {
+		told[decodeWire(t, worker.next(t))["data"].(map[string]any)["callUuid"]] = true
+	}
+	if len(told) != legs {
+		t.Fatalf("%d of %d hangups told", len(told), legs)
+	}
+}

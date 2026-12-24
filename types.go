@@ -19,7 +19,7 @@ type TransferRequest struct {
 	Destination string `json:"destination"`        // Required: destination extension
 	Dialplan    string `json:"dialplan,omitempty"` // Optional: dialplan type (e.g., "XML")
 	Context     string `json:"context,omitempty"`  // Optional: dialplan context
-	Leg         string `json:"leg,omitempty"`      // Optional: "aleg" (default), "bleg", or "both"
+	Leg         string `json:"leg,omitempty"`      // Optional: "aleg" (default), "bleg" or "other", or "both"
 }
 
 type BridgeRequest struct {
