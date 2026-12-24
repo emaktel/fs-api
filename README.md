@@ -912,9 +912,10 @@ curl -X POST http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abcde
 }
 ```
 
-`participant_uuid` is the participant's leg from its first ring until it leaves. The participant sees
-the extension that adds them calling (its `effective_caller_id_name` and `_number`), and an outside
-number sees what the extension's own calls present (its `outbound_caller_id_name` and `_number`).
+`participant_uuid` is the participant's leg from its first ring until it leaves. They join once they
+answer; until then nobody in the room hears them ring. The participant sees the extension that adds
+them calling (its `effective_caller_id_name` and `_number`), and an outside number sees what the
+extension's own calls present (its `outbound_caller_id_name` and `_number`).
 
 **Who is there**:
 ```bash
@@ -962,6 +963,17 @@ curl -X DELETE http://localhost:37274/v1/calls/a1b2c3d4-e5f6-7890-1234-567890abc
 - `mintwo` ends the room, and the call left in it, once a single participant remains.
 - Participants are dialed via background `conference … bgdial`, so `200` means **queued**: ask who is
   there to learn whether they answered.
+- The participant is dialed through the call's own dialplan, where the variable `conference_added_to`
+  names the room. Whatever answers there joins, voicemail too: it would greet the room and record it.
+  To count an extension that doesn't answer as unanswered, hang up in the dialplan extension that leads
+  to voicemail, after the condition that selects its calls:
+  ```xml
+  <condition field="${user_exists}" expression="^true$"/>
+  <condition field="${conference_added_to}" expression="^.+$" break="on-true">
+    <action application="hangup" data="NO_ANSWER"/>
+  </condition>
+  <!-- then the condition whose actions lead to voicemail, as before -->
+  ```
 
 ---
 

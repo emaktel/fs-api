@@ -903,8 +903,10 @@ paths:
         leg (the partner's once its own bridge has ended), then dials `destination` into it via a
         loopback through the call's own dialplan
         context; later adds reuse the room, which ends once one participant is left in it. The
-        participant sees the extension that adds them calling. A call in any other conference
-        answers 409. The join
+        participant sees the extension that adds them calling, and joins once they answer: until
+        then nobody in the room hears them ring. The dialplan leg carries the variable
+        `conference_added_to`, by which a dialplan can keep voicemail from answering for them. A call
+        in any other conference answers 409. The join
         is verified and a 503 is returned if the profile is unavailable. The dial is
         non-blocking — a 200 means the participant was queued, not yet connected: the GET below
         tells how it went.

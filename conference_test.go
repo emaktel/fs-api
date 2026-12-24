@@ -29,15 +29,15 @@ func TestBuildConferenceDialString(t *testing.T) {
 		toll, dest string
 		want       string
 	}{
-		"nothing to pass on": {CallContextInfo{}, "", "200", "[^^:" + leg + "]loopback/200/pbx.example.com"},
+		"nothing to pass on": {CallContextInfo{}, "", "200", "{ignore_early_media=true}[^^:" + leg + ":loopback_export=conference_added_to]loopback/200/pbx.example.com"},
 		"the extension's outside identity": {CallContextInfo{OutboundCallerIDNumber: "15145550199", OutboundCallerIDName: "Smith & O'Brien, Inc"}, "", "200",
-			"[^^:" + leg + `:outbound_caller_id_number=15145550199:outbound_caller_id_name=Smith\s\sO\\\\\\\'Brien,\sInc:loopback_export=outbound_caller_id_number,outbound_caller_id_name]loopback/200/pbx.example.com`},
+			"{ignore_early_media=true}[^^:" + leg + `:outbound_caller_id_number=15145550199:outbound_caller_id_name=Smith\s\sO\\\\\\\'Brien,\sInc:loopback_export=conference_added_to,outbound_caller_id_number,outbound_caller_id_name]loopback/200/pbx.example.com`},
 		"the extension that places it": {CallContextInfo{EffectiveCallerIDNumber: "201", EffectiveCallerIDName: "Zoé Roy", OutboundCallerIDNumber: "15145550199"}, "", "200",
-			"[^^:" + leg + `:effective_caller_id_number=201:effective_caller_id_name=Zoé\sRoy:outbound_caller_id_number=15145550199:loopback_export=effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/200/pbx.example.com`},
+			"{ignore_early_media=true}[^^:" + leg + `:effective_caller_id_number=201:effective_caller_id_name=Zoé\sRoy:outbound_caller_id_number=15145550199:loopback_export=conference_added_to,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/200/pbx.example.com`},
 		"its toll classes, commas and all": {CallContextInfo{OutboundCallerIDNumber: "+15145550199"}, "domestic,international", "15551234567",
-			"[^^:" + leg + ":toll_allow=domestic,international:outbound_caller_id_number=+15145550199:loopback_export=toll_allow,outbound_caller_id_number]loopback/15551234567/pbx.example.com"},
+			"{ignore_early_media=true}[^^:" + leg + ":toll_allow=domestic,international:outbound_caller_id_number=+15145550199:loopback_export=conference_added_to,toll_allow,outbound_caller_id_number]loopback/15551234567/pbx.example.com"},
 		"a number reduced to digits and +": {CallContextInfo{OutboundCallerIDNumber: "1 555-1234 x"}, "", "200",
-			"[^^:" + leg + ":outbound_caller_id_number=15551234:loopback_export=outbound_caller_id_number]loopback/200/pbx.example.com"},
+			"{ignore_early_media=true}[^^:" + leg + ":outbound_caller_id_number=15551234:loopback_export=conference_added_to,outbound_caller_id_number]loopback/200/pbx.example.com"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tc.call.AccountCode = "pbx.example.com"

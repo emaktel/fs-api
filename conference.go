@@ -61,12 +61,16 @@ type ConferenceParticipantsResponse struct {
 //   - toll_allow: the same toll classes gate the dial;
 //   - effective_caller_id_number and effective_caller_id_name: the extension itself, as who places the call;
 //   - outbound_caller_id_number and outbound_caller_id_name: what an outbound route presents outside. Without the number
-//     it would present the extension's, which carriers refuse; without the name, the extension's own.
+//     it would present the extension's, which carriers refuse; without the name, the extension's own;
+//   - conference_added_to: that the call is a participant's, for a dialplan that treats one apart.
 //
 // `[vars]` are set on the leg that joins the room, and loopback_export copies the listed ones to the dialplan's. The
 // `^^:` delimiter leaves the commas of a toll class list alone. tollAllow is already matched against tollAllowPattern.
+//
+// ignore_early_media, read from `{}` alone, has the leg join once it is answered. FreeSWITCH takes a ring tone for an
+// answer otherwise: whoever still rings would be in the room, and everyone there would hear them ring.
 func buildConferenceDialString(call *CallContextInfo, room, participant, tollAllow, dest string) string {
-	vars := []string{"origination_uuid=" + participant, conferenceAddedTo + "=" + room}
+	vars := []string{"origination_uuid=" + participant}
 	var exports []string
 	export := func(name, value string) {
 		if value != "" {
@@ -74,15 +78,14 @@ func buildConferenceDialString(call *CallContextInfo, room, participant, tollAll
 			exports = append(exports, name)
 		}
 	}
+	export(conferenceAddedTo, room)
 	export("toll_allow", tollAllow)
 	export("effective_caller_id_number", sanitizeCallerIDNumber(call.EffectiveCallerIDNumber))
 	export("effective_caller_id_name", fsVarValue(sanitizeCallerIDName(call.EffectiveCallerIDName), ":"))
 	export("outbound_caller_id_number", sanitizeCallerIDNumber(call.OutboundCallerIDNumber))
 	export("outbound_caller_id_name", fsVarValue(sanitizeCallerIDName(call.OutboundCallerIDName), ":"))
-	if len(exports) > 0 {
-		vars = append(vars, "loopback_export="+strings.Join(exports, ","))
-	}
-	return fmt.Sprintf("[^^:%s]loopback/%s/%s", strings.Join(vars, ":"), dest, call.AccountCode)
+	vars = append(vars, "loopback_export="+strings.Join(exports, ","))
+	return fmt.Sprintf("{ignore_early_media=true}[^^:%s]loopback/%s/%s", strings.Join(vars, ":"), dest, call.AccountCode)
 }
 
 // conferenceCallerID is what an added extension sees ringing, as bgdial's last two arguments: the extension that adds

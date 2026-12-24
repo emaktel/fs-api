@@ -343,7 +343,7 @@ func TestConferenceSoftphoneRequest(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil || rec.Code != http.StatusOK || answer.ParticipantUUID != cfLeg {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body)
 			}
-			want := "api conference sp-" + alCall + " bgdial [^^:origination_uuid=" + cfLeg + ":conference_added_to=sp-" + alCall + ":toll_allow=domestic,international:effective_caller_id_number=201:effective_caller_id_name=Ana\\sRoy:outbound_caller_id_number=+15145550199:loopback_export=toll_allow,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/+15145550100/" + alDomain + ` 201 Ana\sRoy`
+			want := "api conference sp-" + alCall + " bgdial {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=sp-" + alCall + ":toll_allow=domestic,international:effective_caller_id_number=201:effective_caller_id_name=Ana\\sRoy:outbound_caller_id_number=+15145550199:loopback_export=conference_added_to,toll_allow,effective_caller_id_number,effective_caller_id_name,outbound_caller_id_number]loopback/+15145550100/" + alDomain + ` 201 Ana\sRoy`
 			if w := esl.writes(); len(w) != 1 || w[0] != want {
 				t.Fatalf("commands %q\nwant %q", w, want)
 			}
@@ -369,7 +369,7 @@ func TestConferenceFirstAddMovesBothLegs(t *testing.T) {
 		"api uuid_setvar " + alCall2 + " hangup_after_bridge false",
 		"api uuid_transfer " + alCall + " conference:" + room + "@softphone+flags{mintwo} inline",
 		"api uuid_transfer " + alCall2 + " conference:" + room + "@softphone+flags{mintwo} inline",
-		"api conference " + room + " bgdial [^^:origination_uuid=" + cfLeg + ":conference_added_to=" + room + "]loopback/1001/" + alDomain,
+		"api conference " + room + " bgdial {ignore_early_media=true}[^^:origination_uuid=" + cfLeg + ":conference_added_to=" + room + ":loopback_export=conference_added_to]loopback/1001/" + alDomain,
 	}
 	if got := esl.writes(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("commands\n got: %q\nwant: %q", got, want)
