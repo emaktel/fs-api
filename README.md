@@ -977,7 +977,8 @@ hold and resume:
   `add-member` and `del-member` alone: they are how fs-api hears who comes and goes.
 - Each leg is moved with its own `uuid_transfer <uuid> conference:<room>@softphone inline`, after
   `park_after_bridge=true` is set on both: the partner is held as the bridge ends, and moved once it is
-  parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.)
+  parked. (`uuid_transfer -both` moves one leg only when the bridge variable is stale.) Of a call on hold,
+  whoever is held is parked first: FreeSWITCH hangs them up when the one that holds leaves the bridge.
 - The conference flag `mintwo` would end the room before the target of an attended transfer has joined it, so
   fs-api hangs up whoever stays alone itself. It looks at every room when it connects to FreeSWITCH, and every
   5 minutes, for an end it didn't hear of.

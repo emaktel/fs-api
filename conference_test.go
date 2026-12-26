@@ -203,6 +203,49 @@ func TestConferenceParticipantsAreNamed(t *testing.T) {
 	}
 }
 
+// Someone is added to a call that is on hold: whoever is held is parked, and nobody is moved before both are.
+func TestAddingToAHeldCallKeepsWhoeverIsHeld(t *testing.T) {
+	withRoom(t, cfRoom)
+	for name, tc := range map[string]struct{ holder, parked string }{
+		"the call holds":       {alCall, cfOut},
+		"the other side holds": {cfOut, alCall},
+		"nobody holds":         {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, esl, dumps := newAllowlistHandlerWithDumps()
+			for leg, partner := range map[string]string{alCall: cfOut, cfOut: alCall} {
+				dumps.add(leg, "accountcode", alDomain)
+				dumps.set(leg, "variable_bridge_uuid", partner)
+			}
+			if tc.holder != "" {
+				dumps.set(tc.holder, "Channel-Call-State", "HELD")
+			}
+			parked, join := "", esl.reply
+			esl.reply = func(cmd string) (string, error) {
+				if leg, ok := strings.CutPrefix(cmd, "api uuid_park "); ok {
+					parked += leg
+					dumps.parkAfter(alCall, 2)
+					dumps.parkAfter(cfOut, 2)
+				}
+				if strings.HasPrefix(cmd, "api uuid_transfer "+alCall+" ") {
+					if tc.holder == "" {
+						dumps.parkAfter(cfOut, 2)
+					} else if dumps.get(alCall, "Channel-State") != "CS_PARK" || dumps.get(cfOut, "Channel-State") != "CS_PARK" {
+						t.Error("moved while the bridge was still ending")
+					}
+				}
+				return join(cmd)
+			}
+			if rec := serve(h, "POST", cfRoute, alDomain, map[string]any{"destination": "203"}); rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+			if parked != tc.parked {
+				t.Fatalf("parked %q in\n%s", parked, asked(esl))
+			}
+		})
+	}
+}
+
 // Someone who was added adds someone else: they join the same room, and nobody is moved. Nor can they take themselves out.
 func TestAParticipantAddsToTheSameConference(t *testing.T) {
 	h, esl, dumps := roomOf(cfAna, cfMiaA)

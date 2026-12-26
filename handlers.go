@@ -1286,6 +1286,21 @@ func (h *APIHandler) waitForPark(leg string) {
 	}
 }
 
+// partHeld parks two bridged legs, set to park as their bridge ends, when one of them holds. FreeSWITCH hangs up whoever is held
+// as the one that holds leaves the bridge (hold_hangup_xfer_exten), unless they are parked by then: they go first.
+func (h *APIHandler) partHeld(a, b *CallContextInfo) {
+	held, holder := a, b
+	if a.Held {
+		held, holder = b, a
+	}
+	if !holder.Held {
+		return
+	}
+	h.attend("uuid_park %s", held.UUID)
+	h.waitForPark(held.UUID)
+	h.waitForPark(holder.UUID)
+}
+
 // sanitizeCallerIDNumber keeps only valid caller-ID-number characters (digits and a leading
 // +). This both prevents argument injection and avoids spaces, which would break the dial
 // string's parsing.
@@ -1313,7 +1328,7 @@ func sanitizeCallerIDNumber(raw string) string {
 //     leaving the partner's bridge to end → hangup_after_bridge (default true) drops it. Instead
 //     we resolve the partner explicitly, pre-arm park_after_bridge=true on both legs (park is
 //     evaluated before hangup, so a torn-down leg is HELD not dropped), and transfer each leg,
-//     the partner once it is parked.
+//     the partner once it is parked. When one of them has the other on hold, partHeld first.
 //   - uuid_transfer is ASYNC, so we POLL the room's members until both legs have joined rather than
 //     reading once (which races the join → false failure).
 //   - Joining via the `conference:` named-bridge form sets CFLAG_BRIDGE_TO, which (together with
@@ -1376,6 +1391,7 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		// Resolve the bridge partner explicitly (see the -both caveat in the doc comment). An
 		// empty partner is valid — a single, unbridged leg — not an error.
 		partner := callInfo.BridgeUUID
+		var partnerInfo *CallContextInfo
 		legs := []string{callUUID}
 		if partner != "" {
 			if !canonicalUUID.MatchString(partner) {
@@ -1383,9 +1399,8 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// The partner is moved into this caller's room: it must be a leg of the same tenant.
-			partnerInfo, perr := h.getCallContext(partner)
-			if perr != nil {
-				h.respondError(w, r, fmt.Sprintf("Failed to read call state: %v", perr), http.StatusBadGateway)
+			if partnerInfo, err = h.getCallContext(partner); err != nil {
+				h.respondError(w, r, fmt.Sprintf("Failed to read call state: %v", err), http.StatusBadGateway)
 				return
 			}
 			if !partnerInfo.Found {
@@ -1412,6 +1427,10 @@ func (h *APIHandler) AddToConference(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.expect(room, legs...)
+
+		if partnerInfo != nil {
+			h.partHeld(callInfo, partnerInfo)
+		}
 
 		// Move each leg into the room explicitly via the `conference:` named-bridge form.
 		for i, leg := range legs {
